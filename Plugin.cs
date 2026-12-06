@@ -45,6 +45,11 @@ public sealed class Plugin : IDalamudPlugin {
 	// 急停後為真：不再自動開跑、不再自動匹配，直到使用者重新開始（見 ClearStopLatch 的呼叫點）。不寫進設定檔，重新載入插件即清除。
 	internal static volatile bool StopLatched;
 	internal static volatile string StopLatchSource = "";
+	// 「本次執行」：不存檔，只有主介面的「開始」「立刻匹配」會設真 ⇒ 載入、重載、進賽道、登入、換區都不會自己開始。
+	// 「啟用」「自動循環」只表示允許；開跑、循環報名、補按參加都要這個旗標。只在主執行緒寫。
+	internal static volatile bool SessionActive;
+	// 舊設定存成「啟用」的使用者，登入後在聊天欄提示一次改成要按「開始」。
+	private static bool _manualStartNoticePending;
 	internal static int LastRaceExpGain;
 	private static short _expOnRaceEnter;
 	private static short _expMaxOnRaceEnter;
@@ -123,7 +128,12 @@ public sealed class Plugin : IDalamudPlugin {
 		Framework.Update += Press;
 		ClientState.TerritoryChanged += TerritoryChanged;
 		ClientState.Logout += OnLogout;
-		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); isRunning = true; }
+		if (!Configuration.ManualStartNoticeShown) {
+			if (Configuration.Enabled) _manualStartNoticePending = true;
+			else Configuration.ManualStartNoticeShown = true;
+		}
+		// 重載時人在賽道上只接著記賽道資料，不自動開跑（要按「開始」）。
+		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); }
 		_stopAllProvider = PluginInterface.GetIpcProvider<string, object>(StopAllIpcName);
 		_stopAllProvider.RegisterAction(RequestStopAll);
 	}
@@ -154,7 +164,7 @@ public sealed class Plugin : IDalamudPlugin {
 		isRunning = false;
 		var held = HeldKeys.Count;
 		ReleaseHeldKeys();
-		Log.Info($"[StopAll] 收到急停（{reason}）：{(wasRunning ? "賽中自動操作已停止" : "原本沒有在賽中操作")}，放開 {held} 個按著的鍵，排著的延遲開跑／自動匹配已作廢；之後不再自動開跑或匹配，直到在主介面重新勾選「啟用」、勾選自動循環、按「立刻匹配」或「解除急停」。設定不變。");
+		Log.Info($"[StopAll] 收到急停（{reason}）：{(wasRunning ? "賽中自動操作已停止" : "原本沒有在賽中操作")}，放開 {held} 個按著的鍵，排著的延遲開跑／自動匹配已作廢；之後不再自動開跑或匹配，直到在主介面重新勾選「啟用」、勾選自動循環、按「開始」、「立刻匹配」或「解除急停」。設定不變。");
 	}
 
 	/// <summary>使用者手動重新開始時呼叫：解除急停閘。只在主執行緒呼叫。</summary>
@@ -163,6 +173,33 @@ public sealed class Plugin : IDalamudPlugin {
 		StopLatched = false;
 		Log.Info($"[StopAll] 急停已解除（{why}）");
 	}
+
+	/// <summary>主介面「開始」「立刻匹配」：開始本次執行並解除急停閘。只在主執行緒呼叫。</summary>
+	internal static void StartSession(string why) {
+		ClearStopLatch(why);
+		if (SessionActive) return;
+		SessionActive = true;
+		Log.Info($"[Session] 本次執行開始（{why}）");
+	}
+
+	/// <summary>主介面「停止」或取消「啟用」：結束本次執行、作廢排著的延遲開跑／匹配、放開按著的鍵。設定不動。只在主執行緒呼叫。</summary>
+	internal static void StopSession(string why) {
+		var was = SessionActive;
+		SessionActive = false;
+		DelayTicket.Advance();
+		isRunning = false;
+		ReleaseHeldKeys();
+		if (was) Log.Info($"[Session] 本次執行結束（{why}）");
+	}
+
+	/// <summary>主介面「開始」：人在賽道上就當場開跑，在循環區域且勾了自動循環就報名。</summary>
+	internal static void StartFromUi() {
+		StartSession("按下「開始」");
+		if (InRace()) isRunning = true;
+		else if (Configuration.AutoDuty && InAutoDutyTerritory()) RequestRace();
+	}
+
+	internal static bool InAutoDutyTerritory() => Configuration.AutoDutyTerritory.Split('|').Contains(ClientState.TerritoryType.ToString());
 
 	private static int PRESS_TIME => Configuration.PressMs * 10000;
 
@@ -580,7 +617,7 @@ public sealed class Plugin : IDalamudPlugin {
 		//    回的是 Task.FromCanceled，委派根本不會執行。
 		var ticket = DelayTicket.Current;
 		_ = Framework.RunOnTick(() => {
-			if (DelayTicket.IsCurrent(ticket) && Configuration.Enabled && !StopLatched && !ClickContentsFinderJoin())
+			if (DelayTicket.IsCurrent(ticket) && Configuration.Enabled && SessionActive && !StopLatched && !ClickContentsFinderJoin())
 				Log.Info("[RequestRace] 3 秒後補按仍找不到義務搜尋器的「參加」按鈕，自動循環可能停在這裡（沒在排隊的話請手動按參加）");
 		}, TimeSpan.FromSeconds(3));
 	}
@@ -600,6 +637,14 @@ public sealed class Plugin : IDalamudPlugin {
 		} catch (Exception e) {
 			Log.Information($"[RequestRace] 讀任務搜尋器選擇失敗：{e.GetType().Name}: {e.Message}");
 		}
+	}
+
+	private static void ShowManualStartNotice() {
+		_manualStartNoticePending = false;
+		Configuration.ManualStartNoticeShown = true;
+		Configuration.Save();
+		ChatGui.Print("[LatihasChocobo] 自動循環改成每次要按「開始」：載入插件、進賽道、登入都不會再自動開始，請在主介面（/lc）按「開始」。");
+		Log.Info("[Session] 已提示：自動循環改成每次要按「開始」");
 	}
 
 	private static void Notify() {
@@ -780,9 +825,10 @@ public sealed class Plugin : IDalamudPlugin {
 		_pressSeq++;
 		var externalStop = Interlocked.Exchange(ref _pendingExternalStop, null);
 		if (externalStop != null) StopAll(externalStop);
+		if (_manualStartNoticePending && ClientState.IsLoggedIn) ShowManualStartNotice();
 		if (Configuration.Enabled) CheckRankUp();
 		// 賽道外一律不送按鍵，不只靠 isRunning 有沒有被及時清掉。
-		if (!Configuration.Enabled || !isRunning || !InRace()) {
+		if (!Configuration.Enabled || !SessionActive || !isRunning || !InRace()) {
 			// 不再操作時把還按著的鍵放開（取消啟用、升到 40 級自動停止、離開賽道）。
 			ReleaseHeldKeys();
 			_raceForegroundClaimed = false;
@@ -1006,7 +1052,7 @@ public sealed class Plugin : IDalamudPlugin {
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
-				if (DelayTicket.IsCurrent(ticket) && !StopLatched && InRace()) isRunning = true;
+				if (DelayTicket.IsCurrent(ticket) && SessionActive && !StopLatched && InRace()) isRunning = true;
 			}, TimeSpan.FromSeconds(Configuration.RaceStartWait));
 		} else {
 			if (isRunning) {
@@ -1042,14 +1088,14 @@ public sealed class Plugin : IDalamudPlugin {
 				_expMaxOnRaceEnter = 0;
 			}
 		}
-		if (Configuration.AutoDuty && Configuration.AutoDutyTerritory.Split('|').Contains(ClientState.TerritoryType.ToString())) {
+		if (Configuration.AutoDuty && InAutoDutyTerritory()) {
 			// 🔴 帶延遲的 RunOnTick（理由同 RequestRace 裡那一處）：卸載期回已取消的 Task，委派不會執行，
 			//    不會在執行緒池上跑 RequestRace() 的原生記憶體存取。
 			// 📌 Configuration.Enabled 的判斷刻意留在委派**裡面**，維持舊行為的
 			//    「等完才看使用者當下有沒有關掉功能」，不是在排程當下先看一次。
 			_ = Framework.RunOnTick(() => {
 				if (!DelayTicket.IsCurrent(ticket)) return;
-				if (Configuration.Enabled && Configuration.AutoDuty && !StopLatched) RequestRace();
+				if (Configuration.Enabled && Configuration.AutoDuty && SessionActive && !StopLatched) RequestRace();
 			}, TimeSpan.FromSeconds(Configuration.AutoDutyWait));
 		}
 	}

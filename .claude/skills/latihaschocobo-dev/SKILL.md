@@ -46,16 +46,16 @@ Dalamud 插件，自動化 FFXIV 陸行鳥競賽（衝刺、閃避、拾取、�
 - `Constant.cs` — 共用常數（如 Windows Message 代碼 `WM_KEYDOWN`/`WM_KEYUP`）。
 
 ## 插件生命週期
-1. `Plugin()` 建構子：讀設定、建 UI 視窗、註冊 `/lc` `/latihaschocobo` 指令、用 `FindWindowEx` 尋找 class name `FFXIVGAME` 且 pid 符合當前行程的視窗（`mwh`）、初始化 `TrackMemory`（傳入插件設定資料夾路徑）、掛 `Framework.Update`/`TerritoryChanged` 事件。若插件重載時剛好人在賽道上，直接補記 `isRunning = true` 與 `TrackMemory.StartRace()`。
+1. `Plugin()` 建構子：讀設定、建 UI 視窗、註冊 `/lc` `/latihaschocobo` 指令、用 `FindWindowEx` 尋找 class name `FFXIVGAME` 且 pid 符合當前行程的視窗（`mwh`）、初始化 `TrackMemory`（傳入插件設定資料夾路徑）、掛 `Framework.Update`/`TerritoryChanged` 事件。若插件重載時剛好人在賽道上，只補記 `TrackMemory.StartRace()`，不自動開跑（`SessionActive` 不存檔、載入時為 false，要按主介面「開始」）。
 2. 每次 `TerritoryChanged` 觸發（切換地圖）：
-   - 進入賽道（389/390/391）→ 記錄起始 territory、依 `BoundaryMode` 決定呼叫 `TrackMemory.StartBoundaryRace()` 或 `StartRace()`、記錄目前經驗值供賽後結算、延遲 `RaceStartWait` 秒後才把 `isRunning` 設為 true（避免載入未完成就開始按鍵；舊設定沒有這欄時沿用 `AutoDutyWait`，見 `MConfiguration.Normalize`）。
+   - 進入賽道（389/390/391）→ 記錄起始 territory、依 `BoundaryMode` 決定呼叫 `TrackMemory.StartBoundaryRace()` 或 `StartRace()`、記錄目前經驗值供賽後結算、延遲 `RaceStartWait` 秒後（且 `SessionActive` 為真）才把 `isRunning` 設為 true（避免載入未完成就開始按鍵；舊設定沒有這欄時沿用 `AutoDutyWait`，見 `MConfiguration.Normalize`）。
    - 離開賽道 → 停止所有按鍵（放開 `PressTime` 中所有 key）、依 `BoundaryMode` 呼叫 `TrackMemory.EndBoundaryRace`/`EndRace` 收尾並存檔、這場有跳躍校正變動就存一次設定、結算本場經驗值增量（`LastRaceExpGain`，需處理經驗值上限重置的情況）。
-   - 若啟用 `AutoDuty` 且目前 territory 屬於設定的「循環區域」清單（`|` 分隔），延遲 `AutoDutyWait` 秒後呼叫 `RequestRace()` 自動開任務搜尋器並點加入（3 秒後補按一次，補按前看 `Enabled`）。兩個等待都由 `Normalize` 夾在 1～3600 秒（`RunOnTick` 負延遲會擲例外）。
+   - 若啟用 `AutoDuty` 且目前 territory 屬於設定的「循環區域」清單（`|` 分隔），延遲 `AutoDutyWait` 秒後（`Enabled`、`AutoDuty`、`SessionActive` 都成立）呼叫 `RequestRace()` 自動開任務搜尋器並點加入（3 秒後補按一次，補按前看 `Enabled` 與 `SessionActive`）。兩個等待都由 `Normalize` 夾在 1～3600 秒（`RunOnTick` 負延遲會擲例外）。
    - 登出（`ClientState.Logout`）把 `_lastRank` 歸零，換角色不會被誤判成 39→40。
 
 ## Press() 主迴圈執行順序（重要，改動時要保持順序關係）
 1. `CheckRankUp()` — `Enabled` 時才跑（不看 `isRunning`）；先判 `RaceChocoboManagerAvailable`（CS 位址解不出時 `Instance()` 會擲例外），讀 `Rank`，40 級時自動關閉 `AutoDuty` 並播提示音。
-2. 若插件未啟用或不在跑步狀態（`!Enabled || !isRunning`）直接 return，後面全部不執行。
+2. 若插件未啟用、沒按「開始」或不在跑步狀態（`!Enabled || !SessionActive || !isRunning`）直接 return，後面全部不執行。
 3. 確保遊戲視窗在前景（`SetForegroundWindow`），因為 `SendMessage` 在某些情況下（例如視窗完全被遮蔽/最小化恢復後）會被系統忽略。
 4. 道具偵測與使用（`CanUseItem()` 讀 ActionBar 圖示材質路徑判斷是否為可用狀態、路徑不含 `070101` 即可用；找的是按鍵提示字等於 `ItemSlotKeyHint()`（由 `KC_1` 推出的數字或字母，推不出用 "1"）的那一格），冷卻 10 秒（`_lastItemUse`，100 奈秒刻度的 `100_000_000L`），用 `PressTime` 機制持按而非瞬按瞬放。所有送鍵、冷卻、速度計算的時間都用 `NowTicks()`（Stopwatch 單調時鐘，單位仍是 100 奈秒刻度），不用 `DateTime.Now`。
 5. 嘗試點擊 `RaceChocoboResult` 結果視窗的確認按鈕（`Click`，模擬 AtkEvent 觸發）。

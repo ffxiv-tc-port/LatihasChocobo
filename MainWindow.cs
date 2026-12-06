@@ -279,7 +279,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 			NewTab("賽鳥", () => {
 				if (ImGui.Checkbox("啟用", ref Configuration.Enabled)) {
 					Configuration.Save();
-					if (!Configuration.Enabled) isRunning = false;
+					if (!Configuration.Enabled) StopSession("取消「啟用」");
 					else ClearStopLatch("重新勾選「啟用」");
 				}
 				if (StopLatched) {
@@ -289,17 +289,25 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				}
 				ImGui.Separator();
 				if (!Configuration.Enabled) return;
+				if (SessionActive) {
+					if (ImGui.Button("停止")) StopSession("按下「停止」");
+					ImGui.SameLine();
+					ImGui.TextColored(green, "本次執行中");
+				} else {
+					if (ImGui.Button("開始")) StartFromUi();
+					ImGui.SameLine();
+					ImGui.TextDisabled("未開始：載入插件、進賽道、登入都不會自動開始");
+				}
 				if (ImGui.Checkbox("進入指定地點自動循環匹配", ref Configuration.AutoDuty)) {
 					Configuration.Save();
 					if (Configuration.AutoDuty) {
 						ClearStopLatch("勾選自動循環匹配");
-						if (Configuration.AutoDutyTerritory.Split('|').Contains(ClientState.TerritoryType.ToString()))
-							RequestRace();
+						if (SessionActive && InAutoDutyTerritory()) RequestRace();
 					}
 				}
 				ImGui.SameLine();
 				if (ImGui.Button("立刻匹配")) {
-					ClearStopLatch("按下「立刻匹配」");
+					StartSession("按下「立刻匹配」");
 					RequestRace();
 				}
 				if (ImGui.InputText("循環區域(用豎線|分隔)", ref Configuration.AutoDutyTerritory, 256)) Configuration.Save();

@@ -14,6 +14,8 @@ public class MConfiguration : IPluginConfiguration {
 	public int PressMs = 30, AutoDutyWait = 5, CcbMaxStar = 1;
 	// 進賽道後到開始自動操作的等待秒數；-1＝舊設定沒有這欄，Normalize 時沿用 AutoDutyWait（維持兩處同值的既有行為）。
 	public int RaceStartWait = -1;
+	// 改成每次手動「開始」的一次性提示是否已顯示過（舊設定沒有這欄＝false）。
+	public bool ManualStartNoticeShown;
 	public int KC_A = 65, KC_D = 68, KC_W = 87, KC_SPACE = 32, KC_1 = 49, KC_2 = 50;
 	public float SpeedHighW = 5f;
 	public int Version { get; set; }
