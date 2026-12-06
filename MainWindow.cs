@@ -303,15 +303,21 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					RequestRace();
 				}
 				if (ImGui.InputText("循環區域(用豎線|分隔)", ref Configuration.AutoDutyTerritory, 256)) Configuration.Save();
-				if (ImGui.InputInt("循環間延遲(s)", ref Configuration.AutoDutyWait)) Configuration.Save();
-				var mgr = RaceChocoboManager.Instance();
-				ImGui.Text($"當前區域: {ClientState.TerritoryType}, 競賽等級: {mgr->Rank}, 經驗: {mgr->ExperienceCurrent}/{mgr->ExperienceMax}, 上場獲得: {LastRaceExpGain}");
-				ImGui.Text($"可訓練次數: {mgr->SessionsAvailable}");
-				ImGui.TextUnformatted($"最高速度:{mgr->MaximumSpeed}% 加速力:{mgr->Acceleration}% 體力:{mgr->Endurance}% 持久力:{mgr->Stamina}% 適應力:{mgr->Cunning}%");
-				DrawAbility("先天性", mgr->AbilityHereditary);
-				ImGui.SameLine();
-				DrawAbility("後天性", mgr->AbilityLearned);
-				if (ImGui.InputInt("按鍵時長(ms)", ref Configuration.PressMs)) Configuration.Save();
+				if (ImGui.InputInt("循環報名前延遲(s)", ref Configuration.AutoDutyWait)) { Configuration.Normalize(); Configuration.Save(); }
+				if (ImGui.InputInt("進賽道後開跑延遲(s)", ref Configuration.RaceStartWait)) { Configuration.Normalize(); Configuration.Save(); }
+				if (RaceChocoboManagerAvailable) {
+					var mgr = RaceChocoboManager.Instance();
+					ImGui.Text($"當前區域: {ClientState.TerritoryType}, 競賽等級: {mgr->Rank}, 經驗: {mgr->ExperienceCurrent}/{mgr->ExperienceMax}, 上場獲得: {LastRaceExpGain}");
+					ImGui.Text($"可訓練次數: {mgr->SessionsAvailable}");
+					ImGui.TextUnformatted($"最高速度:{mgr->MaximumSpeed}% 加速力:{mgr->Acceleration}% 體力:{mgr->Endurance}% 持久力:{mgr->Stamina}% 適應力:{mgr->Cunning}%");
+					DrawAbility("先天性", mgr->AbilityHereditary);
+					ImGui.SameLine();
+					DrawAbility("後天性", mgr->AbilityLearned);
+				} else {
+					ImGui.Text($"當前區域: {ClientState.TerritoryType}");
+					ImGui.TextColored(new Vector4(1f, 0.6f, 0f, 1f), "讀不到陸行鳥競賽資訊（遊戲改版後位址對不上）：等級、經驗、屬性無法顯示，40 級自動停止也不會作用。");
+				}
+				if (ImGui.InputInt("按鍵時長(ms)", ref Configuration.PressMs)) { Configuration.Normalize(); Configuration.Save(); }
 				if (ImGui.InputFloat("超速也加速機率", ref Configuration.SpeedHighW, 1)) Configuration.Save();
 				if (ImGui.Checkbox("低體力/路長禁用超速加速", ref Configuration.DisableSpeedUpWhenLowHP)) Configuration.Save();
 				if (ImGui.Checkbox("高體力/路長強制超速加速(後25%)", ref Configuration.EnableSpeedUpWhenHighHP)) Configuration.Save();

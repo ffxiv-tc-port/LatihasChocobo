@@ -12,8 +12,20 @@ public class MConfiguration : IPluginConfiguration {
 	public float JumpPeakTime = 0.5f;   // 按下跳躍到最高點的秒數（自動校正）
 	public float JumpPeakHeight = 3f;   // 最高點相對起跳的高度差（u）
 	public int PressMs = 30, AutoDutyWait = 5, CcbMaxStar = 1;
+	// 進賽道後到開始自動操作的等待秒數；-1＝舊設定沒有這欄，Normalize 時沿用 AutoDutyWait（維持兩處同值的既有行為）。
+	public int RaceStartWait = -1;
 	public int KC_A = 65, KC_D = 68, KC_W = 87, KC_SPACE = 32, KC_1 = 49, KC_2 = 50;
 	public float SpeedHighW = 5f;
 	public int Version { get; set; }
 	public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
+
+	// RunOnTick 的延遲小於 0 會擲例外、等於 0 會在卸載期就地執行，所以等待至少 1 秒；上限避免超過 Task.Delay 的範圍。
+	public const int MinWaitSeconds = 1, MaxWaitSeconds = 3600, MinPressMs = 1, MaxPressMs = 100_000;
+
+	public void Normalize() {
+		if (RaceStartWait < 0) RaceStartWait = AutoDutyWait;
+		AutoDutyWait = Math.Clamp(AutoDutyWait, MinWaitSeconds, MaxWaitSeconds);
+		RaceStartWait = Math.Clamp(RaceStartWait, MinWaitSeconds, MaxWaitSeconds);
+		PressMs = Math.Clamp(PressMs, MinPressMs, MaxPressMs);
+	}
 }

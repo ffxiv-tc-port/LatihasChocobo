@@ -48,15 +48,16 @@ Dalamud 插件，自動化 FFXIV 陸行鳥競賽（衝刺、閃避、拾取、�
 ## 插件生命週期
 1. `Plugin()` 建構子：讀設定、建 UI 視窗、註冊 `/lc` `/latihaschocobo` 指令、用 `FindWindowEx` 尋找 class name `FFXIVGAME` 且 pid 符合當前行程的視窗（`mwh`）、初始化 `TrackMemory`（傳入插件設定資料夾路徑）、掛 `Framework.Update`/`TerritoryChanged` 事件。若插件重載時剛好人在賽道上，直接補記 `isRunning = true` 與 `TrackMemory.StartRace()`。
 2. 每次 `TerritoryChanged` 觸發（切換地圖）：
-   - 進入賽道（389/390/391）→ 記錄起始 territory、依 `BoundaryMode` 決定呼叫 `TrackMemory.StartBoundaryRace()` 或 `StartRace()`、記錄目前經驗值供賽後結算、延遲 `AutoDutyWait` 秒後才把 `isRunning` 設為 true（避免載入未完成就開始按鍵）。
-   - 離開賽道 → 停止所有按鍵（放開 `PressTime` 中所有 key）、依 `BoundaryMode` 呼叫 `TrackMemory.EndBoundaryRace`/`EndRace` 收尾並存檔、結算本場經驗值增量（`LastRaceExpGain`，需處理經驗值上限重置的情況）。
-   - 若啟用 `AutoDuty` 且目前 territory 屬於設定的「循環區域」清單（`|` 分隔），延遲後呼叫 `RequestRace()` 自動開任務搜尋器並點加入。
+   - 進入賽道（389/390/391）→ 記錄起始 territory、依 `BoundaryMode` 決定呼叫 `TrackMemory.StartBoundaryRace()` 或 `StartRace()`、記錄目前經驗值供賽後結算、延遲 `RaceStartWait` 秒後才把 `isRunning` 設為 true（避免載入未完成就開始按鍵；舊設定沒有這欄時沿用 `AutoDutyWait`，見 `MConfiguration.Normalize`）。
+   - 離開賽道 → 停止所有按鍵（放開 `PressTime` 中所有 key）、依 `BoundaryMode` 呼叫 `TrackMemory.EndBoundaryRace`/`EndRace` 收尾並存檔、這場有跳躍校正變動就存一次設定、結算本場經驗值增量（`LastRaceExpGain`，需處理經驗值上限重置的情況）。
+   - 若啟用 `AutoDuty` 且目前 territory 屬於設定的「循環區域」清單（`|` 分隔），延遲 `AutoDutyWait` 秒後呼叫 `RequestRace()` 自動開任務搜尋器並點加入（3 秒後補按一次，補按前看 `Enabled`）。兩個等待都由 `Normalize` 夾在 1～3600 秒（`RunOnTick` 負延遲會擲例外）。
+   - 登出（`ClientState.Logout`）把 `_lastRank` 歸零，換角色不會被誤判成 39→40。
 
 ## Press() 主迴圈執行順序（重要，改動時要保持順序關係）
-1. `CheckRankUp()` — 讀 `RaceChocoboManager.Instance()->Rank`，40 級時自動關閉 `AutoDuty` 並播提示音，這一步無視 `Enabled`/`isRunning`，隨時都在檢查。
+1. `CheckRankUp()` — `Enabled` 時才跑（不看 `isRunning`）；先判 `RaceChocoboManagerAvailable`（CS 位址解不出時 `Instance()` 會擲例外），讀 `Rank`，40 級時自動關閉 `AutoDuty` 並播提示音。
 2. 若插件未啟用或不在跑步狀態（`!Enabled || !isRunning`）直接 return，後面全部不執行。
 3. 確保遊戲視窗在前景（`SetForegroundWindow`），因為 `SendMessage` 在某些情況下（例如視窗完全被遮蔽/最小化恢復後）會被系統忽略。
-4. 道具偵測與使用（`CanUseItem()` 讀 ActionBar 圖示材質路徑判斷是否為可用狀態、路徑不含 `070101` 即可用），冷卻 100ms（`_lastItemUse`），用 `PressTime` 機制持按而非瞬按瞬放。
+4. 道具偵測與使用（`CanUseItem()` 讀 ActionBar 圖示材質路徑判斷是否為可用狀態、路徑不含 `070101` 即可用；找的是按鍵提示字等於 `ItemSlotKeyHint()`（由 `KC_1` 推出的數字或字母，推不出用 "1"）的那一格），冷卻 10 秒（`_lastItemUse`，100 奈秒刻度的 `100_000_000L`），用 `PressTime` 機制持按而非瞬按瞬放。所有送鍵、冷卻、速度計算的時間都用 `NowTicks()`（Stopwatch 單調時鐘，單位仍是 100 奈秒刻度），不用 `DateTime.Now`。
 5. 嘗試點擊 `RaceChocoboResult` 結果視窗的確認按鈕（`Click`，模擬 AtkEvent 觸發）。
 6. 讀取 `_RaceChocoboParameter` addon：超速圖示材質路徑含 `180043` 判斷 `speedHigh`；體力 `HpPercent` 來自 Counter 節點文字。
 7. 讀取 `_ToDoList` addon 的「進度：」文字算 `RacePercent`（UI 給的是「剩餘」，插件內部轉成「已完成」= `100 - 剩餘`）。
@@ -64,7 +65,7 @@ Dalamud 插件，自動化 FFXIV 陸行鳥競賽（衝刺、閃避、拾取、�
 9. 決定是否要按 W（`notSpeedHigh` 邏輯）：低體力/長路程時關閉超速（`DisableSpeedUpWhenLowHP`），高體力大幅領先剩餘路程時強制超速（`EnableSpeedUpWhenHighHP`，體力比進度高 ≥5%），否則依機率權重 `SpeedHighW` 隨機超速。
 10. 統一放開所有超時未續按的鍵（`PressTime` 逐一檢查，超過 `PRESS_TIME` 就送 `WM_KEYUP`），W 鍵在該按的時候跳過放開。
 11. 計算 `CurrentSpeed`（u/s，用連續兩幀玩家位置差 / 時間差，`dt > 0.01f` 才更新避免除以極小值誤差）。
-12. 跳躍弧線錄製：`_jumpRecording` 為真時持續追蹤玩家 Y 座標找最高點（`_jumpPeakY`/`_jumpPeakTick`），判定「落地」條件是已經過 0.3 秒（下限，避免起跳瞬間誤判）且 Y 座標回到起跳點附近 `_jumpStartY + 0.3f`；落地後若峰值時間 > 0.1s 且峰值高度 > 0.5u 才視為有效跳躍樣本，用 EMA（0.7 舊值 + 0.3 新值）更新 `Configuration.JumpPeakTime`/`JumpPeakHeight` 並立刻存檔。
+12. 跳躍弧線錄製：`_jumpRecording` 為真時持續追蹤玩家 Y 座標找最高點（`_jumpPeakY`/`_jumpPeakTick`），判定「落地」條件是已經過 0.3 秒（下限，避免起跳瞬間誤判）且 Y 座標回到起跳點附近 `_jumpStartY + 0.3f`；落地後若峰值時間 > 0.1s 且峰值高度 > 0.5u 才視為有效跳躍樣本，用 EMA（0.7 舊值 + 0.3 新值）更新 `Configuration.JumpPeakTime`/`JumpPeakHeight` ，只標記髒、離開賽道（或卸載）時才存檔（賽中不同步寫檔）。
 13. **邊界模式短路**：若 `BoundaryMode` 開啟且 `BoundaryPhase > 0`，只記錄邊界路點（`RecordBoundaryWaypoint`）並持續按 A（phase 1）或 D（phase 2），`return` 提前結束本幀，完全不做閃避判定。
 14. 掃描 `ObjectTable` 找最近的壞物件 `badTarget` 與好物件 `goodTarget`（`ObjectKind` 限 `EventObj`/`BattleNpc`）。掃描時同步呼叫 `TrackMemory.RecordObject` 記錄所有壞/好物件位置（不論是否被選為最近目標）。壞物件只有在 `GetTargetSide` 會產生有效閃避方向時才會搶佔「最近」候選（避免選到明明閃不到的遠處/背後物件）。
 15. `TrackMemory.RecordWaypoint` 記錄玩家自身路點；另外掃描 `DataId == 3705`（對手陸行鳥）且距離 <150u 時呼叫 `RecordOpponentWaypoint`（因為對手一定跑在賽道上，可以補強路徑資料，尤其是玩家自己還沒跑過的路段）。
@@ -89,14 +90,12 @@ Dalamud 插件，自動化 FFXIV 陸行鳥競賽（衝刺、閃避、拾取、�
 - `GetOrderedPath(territory)`：對外介面，帶 `_pathCache` 快取，只用 `SeenCount >= ConfirmCount` 的路點建路徑。
 - `GetTrackProgress(territory, playerPos)`：用有序路徑算 3D 總長，`< 200u` 視為資料不完整直接回傳 `default`（呼叫端要自行 fallback）；否則找玩家最近的路徑索引（用 2D XZ 距離避免高低差誤導），回傳 `(已行進%, 剩餘距離, 總長度)`。
 - `IsConfirmed(territory, dataId, pos)`：物件版本的確認判斷，`GetTargetSide` 用它決定要用「已確認」還是「未確認」的距離/角度門檻。
-- `GetCenterCorrection`：另一種置中修正（用左右邊界最近點中點），目前 `Press()` 主迴圈**沒有實際呼叫**，是預留/備用方法（保留 `_lastCenterCorrect` 欄位但未使用），改動時注意這是死碼還是尚待整合的功能。
 - `GetBoundaryCorrection(territory, playerPos, warningDist, localRadius)`：**目前主迴圈實際使用的邊界修正**。只取 `localRadius`（15u）內的邊界點做最近距離比較，避免彎道時抓到遠處不相關的邊界段落；玩家離左邊界 < `warningDist`（5u）且比右邊界近，回傳「往右修正」，反之亦然。
 - `GetPathDirection(territory, playerPos, playerRot, lookAheadDist=15, angleThreshold=12°)`：先在路徑上找「距離 <20u 且在前方（`dot>0.1`）」中分數最高（`dist - dot*5`，就近又順向優先）的最近索引，再從該索引往路徑後方走，累積距離達到 `lookAheadDist` 的點當作目標；若目標與玩家朝向夾角超過 `angleThreshold` 才回傳需要轉的方向，否則視為方向已經對齊回傳 `InValid`。
 - `GetNearestMemoryGoodObjectAhead(territory, playerPos, playerRot, goodDataIds, maxDist=40u)`：在記憶庫中找「已確認、在前方 30°內、距離 3~40u」且最近的好物件，`angleDeg < 5°`（幾乎正前方）視為不需轉向刻意跳過（會自然撿到）。
-- `HasConfirmedGoodObjectOnPath` / `GetUpcomingCurve`：分別是「前方走廊是否有確認好物件」與「25~50u 遠的即將到來彎道方向預測」，目前程式碼中定義了但 **`Press()` 主迴圈未直接呼叫**，屬於預留給未來擴充的工具方法，改動或清理前先確認是否真的未被引用。
 - 邊界模式：`StartBoundaryRace`/`RecordBoundaryWaypoint`/`EndBoundaryRace(territory, isLeft)`，資料合併邏輯與一般路點相同（10u 合併 + 圓形平均朝向）。UI 觸發後自動連跑兩場：`BoundaryPhase` 1→2，跑完 phase 2 才把 `BoundaryMode` 關閉並歸零 phase。
-- `ImportFrom(path)`：合併另一份 `track_memory.json`，物件/路點都用「取兩者 `SeenCount` 較大值」合併而非累加，避免重複匯入把數字虛灌。用於玩家之間互相分享賽道資料。
-- 存檔路徑：`PluginInterface.GetPluginConfigDirectory()/track_memory.json`，`Init()` 時載入，找不到檔案或解析失敗都靜默還原成空字典（`try/catch` 吞掉例外）。
+- 沒有匯入功能（舊的 `ImportFrom` 沒有呼叫端，已刪；要做的話要補錯誤回報、先驗證再合併）。`GetCenterCorrection`、`HasConfirmedGoodObjectOnPath`、`GetUpcomingCurve` 也因沒有呼叫端刪掉了，要找回看 git 歷史。
+- 存檔路徑：`PluginInterface.GetPluginConfigDirectory()/track_memory.json`，`Init()` 時載入；解析失敗先備份再用空資料（`ConfigFileSafety`）；讀到的 null（整區、清單、元素）由 `SanitizeLoaded` 補空或略過並記一行 Information。
 
 ## 閃避判定 GetTargetSide()（核心決策函式）
 輸入單一 `IGameObject`，回傳 `Direction`（Left/Right/Front/FrontUp/InValid）。整體邏輯：
@@ -116,7 +115,6 @@ Dalamud 插件，自動化 FFXIV 陸行鳥競賽（衝刺、閃避、拾取、�
 - 新增/調整距離、角度常數時，同時考慮「未確認」與「已確認」兩種情況，並維持「未確認更保守、已確認後更積極」的既有設計關係，否則賽道記憶累積後行為反而會變差。
 - `TrackMemory` 所有查詢方法在無資料/資料不足時要回傳 `Direction.InValid`（或 `default` tuple），呼叫端才能安全 fallback 到即時偵測或 UI 百分比；不要讓查詢方法在資料不足時拋例外或回傳誤導性的預設方向。
 - `Press()` 內任何 early return / `goto`（`BoundaryMode` 短路、`goto endPress`）都要重新檢查有沒有漏掉「每幀必須執行」的記錄邏輯（速度計算、`RecordWaypoint`、跳躍錄製更新），否則賽道記憶或校正值會不完整或斷斷續續。目前邊界模式的 `return` 是在速度計算與跳躍錄製「之後」才觸發，屬於刻意設計，改動順序前務必確認。
-- `GetCenterCorrection`、`HasConfirmedGoodObjectOnPath`、`GetUpcomingCurve` 目前未被 `Press()` 呼叫，屬於預留擴充或已被 `GetBoundaryCorrection`/`GetPathDirection` 取代的舊方法，清理前先全文搜尋確認真的沒有引用點（含 UI 層）。
 - 修改 `MConfiguration.cs` 欄位要注意這是直接序列化存檔的 class，欄位改名/型別變更會讓舊存檔的該欄位還原成 default 而非報錯，一般不需要額外遷移邏輯，但要意識到玩家舊存檔會悄悄「重設」某些值（例如 `JumpPeakTime`/`JumpPeakHeight` 這類靠執行期累積校正的欄位，改名後等於歸零重新學習）。
-- `TrackMemory.Save()` 每次 `EndRace`/`EndBoundaryRace`/`ImportFrom` 都會整份 `_db` 重新序列化寫檔，賽道數量、物件數量大量增加後注意 I/O 成本；目前寫法是同步阻塞寫檔，若之後要優化建議做成非同步或節流。
+- `TrackMemory.Save()` 每次 `EndRace`/`EndBoundaryRace`/`Clear` 都會整份 `_db` 重新序列化寫檔，賽道數量、物件數量大量增加後注意 I/O 成本；目前寫法是同步阻塞寫檔，若之後要優化建議做成非同步或節流。
 - UI（`MainWindow.cs` 賽道分頁）畫的路線圖把世界座標旋轉 90° 顯示（`W2C` 轉換：`maxZ - wz` 當畫布 X、`wx - minX` 當畫布 Y），新增任何疊加圖層（例如新增物件類型的圖示）都要套用同一個 `W2C` 轉換，否則會跟既有路線/邊界對不齊。

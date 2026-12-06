@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
@@ -68,13 +69,14 @@ public sealed class Plugin : IDalamudPlugin {
 	internal static int RacePercent;
 	private static long _lastItemUse;
 	private static long LastPress2;
-	private static long _lastCenterCorrect;
 	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
 	private static long _jumpPressTick;
 	private static long _jumpPeakTick;
 	private static float _jumpStartY;
 	private static float _jumpPeakY;
+	// 跳躍校正值只改記憶體，離開賽道或卸載時才存檔（賽中不在主執行緒同步寫檔）。
+	private static bool _jumpCalibrationDirty;
 	private static Vector3 _prevPos;
 	private static long _prevPosTick;
 	internal static float CurrentSpeed;
@@ -103,6 +105,7 @@ public sealed class Plugin : IDalamudPlugin {
 
 	public Plugin() {
 		Configuration = PluginInterface.GetPluginConfig() as MConfiguration ?? new MConfiguration();
+		Configuration.Normalize();
 		_mainWindow = new MainWindow();
 		WindowSystem.AddWindow(_mainWindow);
 		var p = new CommandInfo(OnCommand) {
@@ -119,6 +122,7 @@ public sealed class Plugin : IDalamudPlugin {
 		AddonPressGuard.Attach(Framework, AddonLifecycle);
 		Framework.Update += Press;
 		ClientState.TerritoryChanged += TerritoryChanged;
+		ClientState.Logout += OnLogout;
 		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); isRunning = true; }
 		_stopAllProvider = PluginInterface.GetIpcProvider<string, object>(StopAllIpcName);
 		_stopAllProvider.RegisterAction(RequestStopAll);
@@ -162,6 +166,10 @@ public sealed class Plugin : IDalamudPlugin {
 
 	private static int PRESS_TIME => Configuration.PressMs * 10000;
 
+	// 單調時鐘，單位沿用 100 奈秒刻度（和 PRESS_TIME 與各處冷卻常數同單位）；系統時間被調動也不會卡鍵。
+	private static readonly double MonoTickScale = (double)TimeSpan.TicksPerSecond / Stopwatch.Frequency;
+	private static long NowTicks() => (long)(Stopwatch.GetTimestamp() * MonoTickScale);
+
 	internal static MConfiguration Configuration { get; private set; } = null!;
 	[PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
 	[PluginService] internal static IPluginLog Log { get; set; } = null!;
@@ -186,7 +194,9 @@ public sealed class Plugin : IDalamudPlugin {
 		CommandManager.RemoveHandler("/lc");
 		CommandManager.RemoveHandler("/latihaschocobo");
 		ClientState.TerritoryChanged -= TerritoryChanged;
+		ClientState.Logout -= OnLogout;
 		Framework.Update -= Press;
+		SaveJumpCalibration();
 		AddonPressGuard.Detach(Framework);
 	}
 
@@ -292,7 +302,7 @@ public sealed class Plugin : IDalamudPlugin {
 
 	private static void LogThrottled(string tag, Exception e) {
 		var key = $"{tag}|{e.GetType().Name}|{e.Message}";
-		var now = DateTime.Now.Ticks;
+		var now = NowTicks();
 		if (_logThrottle.TryGetValue(key, out var st)) {
 			if (now - st.Last < LogThrottleTicks) {
 				_logThrottle[key] = (st.Last, st.Suppressed + 1);
@@ -312,9 +322,10 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	private static void TryPress(int code, float percent = 1000) {
-		if (!PressTime.ContainsKey(code)) PressTime[code] = DateTime.Now.Ticks;
-		if (DateTime.Now.Ticks - PressTime[code] <= PRESS_TIME) return;
-		PressTime[code] = DateTime.Now.Ticks;
+		var now = NowTicks();
+		if (!PressTime.ContainsKey(code)) PressTime[code] = now;
+		if (now - PressTime[code] <= PRESS_TIME) return;
+		PressTime[code] = now;
 		if (!(percent > 100) && !(_random.NextDouble() * 100 < percent)) return;
 		KeyDown(code);
 	}
@@ -334,17 +345,6 @@ public sealed class Plugin : IDalamudPlugin {
 	private static void ReleaseHeldKeys() {
 		if (HeldKeys.Count == 0) return;
 		HeldKeys.ReleaseAll(static code => SendMessage(mwh, WM_KEYUP, code, 0));
-	}
-
-	// internal static unsafe AtkResNode* FirstAtkUnitBaseByType(AtkUnitBase* root, int type) => FirstAtkUnitBaseByType(root->UldManager, type);
-	internal static unsafe AtkResNode* FirstAtkUnitBaseByType(AtkResNode* root, int type) {
-		// root 為 null 時不解參考，直接落到下面既有的 throw（不新增例外型別）。
-		var prevNode = root == null ? null : root->ChildNode;
-		while (prevNode != null) {
-			if ((int)prevNode->Type == type) return prevNode;
-			prevNode = prevNode->PrevSiblingNode;
-		}
-		throw new Exception($"Failed to find BaseComponentNode: {type}");
 	}
 
 	internal static unsafe AtkResNode* FirstAtkUnitBaseByType(AtkUldManager UldManager, int type) {
@@ -412,16 +412,6 @@ public sealed class Plugin : IDalamudPlugin {
 		if (resource == null || resource->TexFileResourceHandle == null) return null;
 		return resource->TexFileResourceHandle->ResourceHandle.FileName.ToString();
 	}
-	// internal static unsafe AtkResNode* FirstAtkUnitBaseByType(AtkUldManager UldManager, int type) {
-	//     // for (var i = 0; i < UldManager.NodeListCount; i++) {
-	//     //     var Node = UldManager.NodeList[i];
-	//     //     if ((int)Node->Type == type) return Node;
-	//     // }
-	//     // throw new Exception($"Failed to find BaseComponentNode: {type}");
-	//     
-	// }
-
-	// internal static unsafe List<AtkResNodeWrapper> AllAtkUnitBaseByType(AtkUnitBase* root, int type) => AllAtkUnitBaseByType(root->UldManager, type);
 
 	internal static unsafe List<AtkResNodeWrapper> AllAtkUnitBaseByType(AtkResNode* root, int type) {
 		List<AtkResNodeWrapper> result = [];
@@ -451,6 +441,13 @@ public sealed class Plugin : IDalamudPlugin {
 
 	internal static string CanUseItemDebug = "";
 
+	// 技能列那一格的按鍵提示字：由 KC_1 推（數字與英文字母鍵），推不出就沿用 "1"。
+	internal static string ItemSlotKeyHint() {
+		var vk = Configuration.KC_1;
+		if (vk is >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5A) return ((char)vk).ToString();
+		return "1";
+	}
+
 	/// <summary>
 	/// 判斷技能列第 1 格上是不是掛著可用的道具。
 	/// <para>🔴 每幀路徑（<see cref="Press"/> 每一幀呼叫）。整條 <c>節點-&gt;元件-&gt;節點-&gt;元件…</c> 都是
@@ -466,7 +463,7 @@ public sealed class Plugin : IDalamudPlugin {
 				var slot = ComponentOf(BaseComponentNodew.Node);
 				if (slot == null) continue;
 				var TextNode = FindFirstNodeByType(slot->UldManager, (int)NodeType.Text);
-				if (TextOfNode(TextNode) != "1") continue;
+				if (TextOfNode(TextNode) != ItemSlotKeyHint()) continue;
 				var dragDrop = ComponentOf(FindFirstNodeByType(slot->UldManager, 1002));
 				if (dragDrop == null) break;
 				var icon = ComponentOf(FindFirstNodeByType(dragDrop->UldManager, 1001));
@@ -574,6 +571,7 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	internal static void RequestRace() {
+		LogContentsFinderSelection();
 		if (ClickContentsFinderJoin()) return;
 		OpenContentsFinder();
 		// 🔴 刻意用**帶延遲的** RunOnTick，不用 Task.Run＋RunOnFrameworkThread：後者在 Framework.IsFrameworkUnloading
@@ -582,16 +580,37 @@ public sealed class Plugin : IDalamudPlugin {
 		//    回的是 Task.FromCanceled，委派根本不會執行。
 		var ticket = DelayTicket.Current;
 		_ = Framework.RunOnTick(() => {
-			if (DelayTicket.IsCurrent(ticket) && !StopLatched && !ClickContentsFinderJoin())
+			if (DelayTicket.IsCurrent(ticket) && Configuration.Enabled && !StopLatched && !ClickContentsFinderJoin())
 				Log.Info("[RequestRace] 3 秒後補按仍找不到義務搜尋器的「參加」按鈕，自動循環可能停在這裡（沒在排隊的話請手動按參加）");
 		}, TimeSpan.FromSeconds(3));
+	}
+
+	// 診斷：報名前記下任務搜尋器目前選的項目，用來確認 CS 的欄位在台服讀得到正確值，之後才能拿它擋「勾的不是陸行鳥競賽」。
+	// 只讀 agent 本體內的欄位，不解參考向量裡的指標（欄位位置未經台服實機確認）。
+	private static unsafe void LogContentsFinderSelection() {
+		try {
+			var agentModule = AgentModule.Instance();
+			if (agentModule == null) return;
+			var agent = (AgentContentsFinder*)agentModule->GetAgentByInternalId(AgentId.ContentsFinder);
+			if (agent == null) return;
+			var vec = agent->SelectedContent;
+			var span = (long)vec.Last - (long)vec.First;
+			var count = vec.First == null || span < 0 ? -1 : span / sizeof(ContentsId);
+			Log.Information($"[RequestRace] 任務搜尋器目前選擇（診斷，尚未用來擋報名）：SelectedDuty={agent->SelectedDuty.ContentType}/{agent->SelectedDuty.Id}，SelectedContent 筆數={count}，HasRouletteSelected={agent->HasRouletteSelected}");
+		} catch (Exception e) {
+			Log.Information($"[RequestRace] 讀任務搜尋器選擇失敗：{e.GetType().Name}: {e.Message}");
+		}
 	}
 
 	private static void Notify() {
 		unsafe { FFXIVClientStructs.FFXIV.Client.UI.UIGlobals.PlaySoundEffect(36); }
 	}
 
+	// CS 的 Instance() 位址解不出時會擲例外，先看產生的位址指標。
+	internal static unsafe bool RaceChocoboManagerAvailable => RaceChocoboManager.StaticAddressPointers.pInstance != null;
+
 	private static unsafe void CheckRankUp() {
+		if (!RaceChocoboManagerAvailable) return;
 		var mgr = RaceChocoboManager.Instance();
 		var rank = mgr->Rank;
 		if (_lastRank != 0 && rank == 40 && _lastRank == 39 && Configuration.AutoDuty) {
@@ -761,7 +780,7 @@ public sealed class Plugin : IDalamudPlugin {
 		_pressSeq++;
 		var externalStop = Interlocked.Exchange(ref _pendingExternalStop, null);
 		if (externalStop != null) StopAll(externalStop);
-		CheckRankUp();
+		if (Configuration.Enabled) CheckRankUp();
 		// 賽道外一律不送按鍵，不只靠 isRunning 有沒有被及時清掉。
 		if (!Configuration.Enabled || !isRunning || !InRace()) {
 			// 不再操作時把還按著的鍵放開（取消啟用、升到 40 級自動停止、離開賽道）。
@@ -775,10 +794,10 @@ public sealed class Plugin : IDalamudPlugin {
 		TickResultClaim();
 		// Item — check first for fastest response
 		canUseItem = CanUseItem();
-		if (canSendKeys && Configuration.AutoUseItem && canUseItem && DateTime.Now.Ticks - _lastItemUse > 100_000_000L) {
-			_lastItemUse = DateTime.Now.Ticks;
+		if (canSendKeys && Configuration.AutoUseItem && canUseItem && NowTicks() - _lastItemUse > 100_000_000L) {
+			_lastItemUse = NowTicks();
 			// 用 PressTime 機制持按 PRESS_TIME ms 後才放開，避免 0ms 按鍵被遊戲忽略
-			PressTime[Configuration.KC_1] = DateTime.Now.Ticks;
+			PressTime[Configuration.KC_1] = _lastItemUse;
 			KeyDown(Configuration.KC_1);
 		}
 		// End
@@ -815,7 +834,7 @@ public sealed class Plugin : IDalamudPlugin {
 			return;
 		}
 		// 用靜止物件計算速度
-		var nowTicks = DateTime.Now.Ticks;
+		var nowTicks = NowTicks();
 		// 技能2：體力充足(>70%)或進度>75%時使用，最短冷卻20秒
 		var skill2Cooldown = nowTicks - LastPress2 > 200_000_000L;
 		// 🔴 載入畫面／登出的瞬間 LocalPlayer 會是 null，而 isRunning 這時仍可能是 true
@@ -843,7 +862,7 @@ public sealed class Plugin : IDalamudPlugin {
 				         t,
 				         time = t.p.Value
 			         })
-			         .Where(t => DateTime.Now.Ticks - t.time > PRESS_TIME)
+			         .Where(t => nowTicks - t.time > PRESS_TIME)
 			         .Select(t => t.t.code)) {
 			if (notSpeedHigh && code == Configuration.KC_W) continue;
 			KeyUp(code);
@@ -871,7 +890,7 @@ public sealed class Plugin : IDalamudPlugin {
 					// 指數移動平均，避免單次異常影響
 					Configuration.JumpPeakTime = Configuration.JumpPeakTime * 0.7f + peakTime * 0.3f;
 					Configuration.JumpPeakHeight = Configuration.JumpPeakHeight * 0.7f + peakHeight * 0.3f;
-					Configuration.Save();
+					_jumpCalibrationDirty = true;
 				}
 				_jumpRecording = false;
 			}
@@ -962,7 +981,17 @@ public sealed class Plugin : IDalamudPlugin {
 
 	private static bool InRace() => ClientState.TerritoryType is 389 or 390 or 391;
 
+	private static void SaveJumpCalibration() {
+		if (!_jumpCalibrationDirty) return;
+		_jumpCalibrationDirty = false;
+		Configuration.Save();
+	}
+
+	// 換角色時等級要重新起算，否則上一個角色的 39 會和這個角色的 40 湊成「升級」。
+	private static void OnLogout(int type, int code) => _lastRank = 0;
+
 	private static unsafe (short exp, short max) GetCurrentExp() {
+		if (!RaceChocoboManagerAvailable) return (0, 0);
 		var mgr = RaceChocoboManager.Instance();
 		return (mgr->ExperienceCurrent, mgr->ExperienceMax);
 	}
@@ -978,7 +1007,7 @@ public sealed class Plugin : IDalamudPlugin {
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
 				if (DelayTicket.IsCurrent(ticket) && !StopLatched && InRace()) isRunning = true;
-			}, TimeSpan.FromSeconds(Configuration.AutoDutyWait));
+			}, TimeSpan.FromSeconds(Configuration.RaceStartWait));
 		} else {
 			if (isRunning) {
 				isRunning = false;
@@ -1002,6 +1031,7 @@ public sealed class Plugin : IDalamudPlugin {
 				}
 				_raceStartTerritory = 0;
 			}
+			SaveJumpCalibration();
 			if (_expOnRaceEnter > 0 || _expMaxOnRaceEnter > 0) {
 				var (expAfter, maxAfter) = GetCurrentExp();
 				if (maxAfter == _expMaxOnRaceEnter)

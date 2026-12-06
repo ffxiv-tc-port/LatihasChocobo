@@ -62,7 +62,12 @@ public static class TrackMemory {
 		string? problem;
 		try {
 			var loaded = JsonSerializer.Deserialize<Dictionary<ushort, TrackData>>(File.ReadAllText(_savePath));
-			if (loaded != null) { _db = loaded; return; }
+			if (loaded != null) {
+				var fixes = SanitizeLoaded(loaded);
+				_db = loaded;
+				if (fixes > 0) Plugin.Log.Information($"[賽道記憶] track_memory.json 有 {fixes} 處是 null（手改或外來的檔），已補成空資料或略過該區域。");
+				return;
+			}
 			problem = "內容無法辨識（解析結果是 null）";
 		} catch (Exception e) {
 			problem = $"{e.GetType().Name}: {e.Message}";
@@ -71,6 +76,24 @@ public static class TrackMemory {
 		ConfigFileSafety.BackupUnreadable(_savePath, $"賽道記憶讀不懂（{problem}），這次改用空資料",
 			"下一場比賽結束或清除賽道時，會用目前的資料整份覆寫 track_memory.json。",
 			m => Plugin.Log.Information("{Message:l}", m));
+	}
+
+	// 讀進來的值可能有 null（整區、某個清單或清單裡的元素）；不補的話之後每幀都在 LINQ 上擲例外。
+	internal static int SanitizeLoaded(Dictionary<ushort, TrackData> db) {
+		var fixes = 0;
+		foreach (var key in db.Keys.ToList()) {
+			var d = db[key];
+			if (d is null) { db.Remove(key); fixes++; continue; }
+			if (d.Objects is null) { d.Objects = []; fixes++; }
+			if (d.Waypoints is null) { d.Waypoints = []; fixes++; }
+			if (d.LeftBoundary is null) { d.LeftBoundary = []; fixes++; }
+			if (d.RightBoundary is null) { d.RightBoundary = []; fixes++; }
+			fixes += d.Objects.RemoveAll(o => o is null);
+			fixes += d.Waypoints.RemoveAll(w => w is null);
+			fixes += d.LeftBoundary.RemoveAll(w => w is null);
+			fixes += d.RightBoundary.RemoveAll(w => w is null);
+		}
+		return fixes;
 	}
 
 	public static void Save() {
@@ -214,22 +237,6 @@ public static class TrackMemory {
 		return d.Objects.Any(o => o.DataId == dataId && o.SeenCount >= ConfirmCount && Vector3.Distance(o.Position, pos) < ObjMerge);
 	}
 
-	// 賽道中心修正：回傳 (方向, 偏移距離)，偏移 < deadZone 時回傳 InValid
-	public static (Plugin.Direction dir, float offset) GetCenterCorrection(ushort territory, Vector3 playerPos, float playerRot, float deadZone = 3f) {
-		if (!_db.TryGetValue(territory, out var data)) return (Plugin.Direction.InValid, 0f);
-		if (data.LeftBoundary.Count == 0 || data.RightBoundary.Count == 0) return (Plugin.Direction.InValid, 0f);
-		var p2 = new Vector2(playerPos.X, playerPos.Z);
-		var leftNearest = data.LeftBoundary.MinBy(w => Vector2.Distance(p2, new Vector2(w.X, w.Z)))!;
-		var rightNearest = data.RightBoundary.MinBy(w => Vector2.Distance(p2, new Vector2(w.X, w.Z)))!;
-		var center = (new Vector2(leftNearest.X, leftNearest.Z) + new Vector2(rightNearest.X, rightNearest.Z)) / 2f;
-		var toCenter = center - p2;
-		var offset = toCenter.Length();
-		if (offset < deadZone) return (Plugin.Direction.InValid, 0f);
-		var fwd = new Vector2(MathF.Sin(playerRot), MathF.Cos(playerRot));
-		var cross = fwd.X * toCenter.Y - fwd.Y * toCenter.X;
-		return (cross > 0 ? Plugin.Direction.Right : Plugin.Direction.Left, offset);
-	}
-
 	// 邊界修正：若玩家太靠近左/右邊界，回傳應向哪側修正
 	// 只取 localRadius 範圍內的邊界點，避免彎道時抓到遠處不相關段落
 	public static Plugin.Direction GetBoundaryCorrection(ushort territory, Vector3 playerPos, float warningDist = 4f, float localRadius = 15f) {
@@ -317,59 +324,6 @@ public static class TrackMemory {
 		return best;
 	}
 
-	// 判斷前方走廊（半寬 corridorHalf 單位，距離 5-maxDist）內是否有確認好物件
-	public static bool HasConfirmedGoodObjectOnPath(ushort territory, Vector3 playerPos, float playerRot,
-		IEnumerable<uint> goodDataIds, float corridorHalf = 7f, float maxDist = 50f) {
-		if (!_db.TryGetValue(territory, out var data)) return false;
-		var goodSet = new HashSet<uint>(goodDataIds);
-		var fwd = new Vector2(MathF.Sin(playerRot), MathF.Cos(playerRot));
-		foreach (var o in data.Objects) {
-			if (!goodSet.Contains(o.DataId) || o.SeenCount < ConfirmCount) continue;
-			var toObj = new Vector2(o.X - playerPos.X, o.Z - playerPos.Z);
-			var dot = Vector2.Dot(fwd, toObj);
-			if (dot < 5f || dot > maxDist) continue;
-			if (MathF.Abs(fwd.X * toObj.Y - fwd.Y * toObj.X) < corridorHalf) return true;
-		}
-		return false;
-	}
-
-	// 遠距彎道預測：minDist-maxDist 單位前的路點旋轉方向，提前轉向
-	public static Plugin.Direction GetUpcomingCurve(ushort territory, Vector3 playerPos, float playerRot,
-		float minDist = 25f, float maxDist = 50f, float angleThreshold = 0.26f) {
-		if (!_db.TryGetValue(territory, out var data)) return Plugin.Direction.InValid;
-		var forwardDir = new Vector2(MathF.Sin(playerRot), MathF.Cos(playerRot));
-		var upcoming = data.Waypoints
-			.Where(w => w.SeenCount >= ConfirmCount)
-			.Select(w => {
-				var toTarget = new Vector2(w.X - playerPos.X, w.Z - playerPos.Z);
-				var len = toTarget.Length();
-				var dot = len > 0 ? Vector2.Dot(forwardDir, toTarget / len) : 0f;
-				return (dist: len, dot, wp: w);
-			})
-			.Where(x => x.dot > 0.4f && x.dist > minDist && x.dist < maxDist)
-			.OrderBy(x => x.dist)
-			.Select(x => x.wp)
-			.Take(5)
-			.ToList();
-		if (upcoming.Count < 2) return Plugin.Direction.InValid;
-
-		var lookAheadWps = upcoming.Skip(upcoming.Count / 2).ToList();
-		var sx = lookAheadWps.Sum(w => MathF.Sin(w.Rotation));
-		var cx = lookAheadWps.Sum(w => MathF.Cos(w.Rotation));
-		var targetRot = MathF.Atan2(sx, cx);
-
-		var diff = AngleDiff(playerRot, targetRot);
-		if (MathF.Abs(diff) < angleThreshold) return Plugin.Direction.InValid;
-		return diff > 0 ? Plugin.Direction.Right : Plugin.Direction.Left;
-	}
-
-	private static float AngleDiff(float a, float b) {
-		var d = b - a;
-		while (d > MathF.PI) d -= 2 * MathF.PI;
-		while (d < -MathF.PI) d += 2 * MathF.PI;
-		return d;
-	}
-
 	// 根據有序路徑計算實際路程進度
 	// 回傳 (已行進%, 剩餘距離(u), 總長度(u))；無資料時回傳 default
 	public static (float traveledPct, float remainingU, float totalU) GetTrackProgress(ushort territory, Vector3 playerPos) {
@@ -403,29 +357,5 @@ public static class TrackMemory {
 
 	public static TrackData? GetData(ushort territory) => _db.TryGetValue(territory, out var d) ? d : null;
 	public static void Clear(ushort territory) { _db.Remove(territory); _pathCache.Remove(territory); Save(); }
-	public static IReadOnlyCollection<ushort> KnownTerritories => _db.Keys;
 	public static string? SavePath => _savePath;
-
-	public static void ImportFrom(string path) {
-		try {
-			var imported = JsonSerializer.Deserialize<Dictionary<ushort, TrackData>>(File.ReadAllText(path));
-			if (imported == null) return;
-			foreach (var (territory, srcData) in imported) {
-				if (!_db.ContainsKey(territory)) _db[territory] = new TrackData();
-				var dst = _db[territory];
-				foreach (var o in srcData.Objects) {
-					var match = dst.Objects.FirstOrDefault(e => e.DataId == o.DataId && Vector3.Distance(e.Position, o.Position) < ObjMerge);
-					if (match != null) match.SeenCount = Math.Max(match.SeenCount, o.SeenCount);
-					else dst.Objects.Add(o);
-				}
-				foreach (var w in srcData.Waypoints) {
-					var match = dst.Waypoints.FirstOrDefault(e => Vector3.Distance(e.Position, w.Position) < WpMerge);
-					if (match != null) match.SeenCount = Math.Max(match.SeenCount, w.SeenCount);
-					else dst.Waypoints.Add(w);
-				}
-			}
-			_pathCache.Clear();
-			Save();
-		} catch { }
-	}
 }
