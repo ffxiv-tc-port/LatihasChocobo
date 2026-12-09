@@ -9,6 +9,7 @@ using Dalamud.Utility;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using static LatihasChocobo.Plugin;
+using TcUiKit;
 
 namespace LatihasChocobo;
 
@@ -502,8 +503,12 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				}
 			});
 			NewTab("賽道", () => {
-				ImGui.TextDisabled($"記錄好/壞物件位置與路點，{TrackMemory.ConfirmCount}場後視為確認，用於精準閃避時機與彎道預轉向");
+				if (TcUi.InfoMarker(sameLine: false)) {
+					using var tip = TcUi.BeginTooltip();
+					ImGui.TextUnformatted($"記錄好/壞物件位置與路點，{TrackMemory.ConfirmCount}場後視為確認，用於精準閃避時機與彎道預轉向");
+				}
 				if (TrackMemory.SavePath != null) {
+					ImGui.SameLine();
 					ImGui.TextDisabled(TrackMemory.SavePath);
 					ImGui.SameLine();
 					if (ImGui.SmallButton("開啟資料夾"))
@@ -609,7 +614,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				}
 			});
 			NewTab("物件", () => {
-				ImGui.TextDisabled("顯示附近所有物件，用於識別障礙怪物 DataId");
+				TcUi.InfoMarker("顯示附近所有物件，用於識別障礙怪物 DataId", sameLine: false);
 				List<string[]> data = [];
 				foreach (var obj in GetNearbyObjects()) {
 					var dist = (int)System.Numerics.Vector3.Distance(ObjectTable.LocalPlayer!.Position, obj.Position);
