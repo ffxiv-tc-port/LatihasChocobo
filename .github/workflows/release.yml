@@ -1,0 +1,115 @@
+# 2026-08-24 repo 重建後 touch：dispatch-only workflow 不會自動重新註冊，需一個觸及本檔的 commit
+name: Release
+
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install .NET
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: |
+            9.x
+            10.x
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
+      - name: Download Dalamud (pinned TC-compatible build)
+        shell: pwsh
+        run: |
+          $pinUrl = 'https://github.com/ffxiv-tc-port/Dalamud/releases/download/dalamud-pin-v7.30.0.1/dalamud-api13-net9.zip'
+          Invoke-WebRequest -Uri $pinUrl -OutFile dalamud-pinned.zip
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath dalamud-pinned.zip).Hash
+          if ($sha -ne '6E1B3EEA235A26226772566D6A825DDF33E700DCEFEB158D356FBF8FB45650AB') { throw "pinned Dalamud SHA256 mismatch: $sha" }
+          Expand-Archive -Force dalamud-pinned.zip "$env:RUNNER_TEMP\dalamud-pinned\"
+      - name: Compute version
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME -replace '^v'
+          "VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build with dotnet
+        run: dotnet build --configuration Release -p:Version=$env:VER -p:AssemblyVersion=$env:VER -p:FileVersion=$env:VER -p:DalamudLibPath="$env:RUNNER_TEMP\dalamud-pinned\"
+      - name: Rename artifact to LatihasChocobo.zip
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path . -Recurse -Filter latest.zip | Select-Object -First 1
+          Copy-Item $zip.FullName -Destination "LatihasChocobo.zip"
+      - name: 帳號痕跡閘門（上傳前；needle 由 secret 提供，讀不到就不放行）
+        shell: pwsh
+        env:
+          LEAK_GUARD_NEEDLE: ${{ secrets.LEAK_GUARD_NEEDLE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression
+          $n = "$env:LEAK_GUARD_NEEDLE".Trim().ToLowerInvariant()
+          if ($n.Length -lt 4 -or $n -cnotmatch '^[a-z0-9_.-]+$') { throw "secret LEAK_GUARD_NEEDLE is empty or malformed; refusing to upload" }
+          $L = [Text.Encoding]::Latin1
+          $cases = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          [void]$cases.Add($n); [void]$cases.Add($n.Substring(0, 1).ToUpperInvariant() + $n.Substring(1)); [void]$cases.Add($n.ToUpperInvariant())
+          $pats = @(foreach ($c in $cases) { ,@($c, 1); ,@((-join ($c.ToCharArray() | ForEach-Object { [string]$_ + [char]0 })), 2) })
+          $full = [int][Math]::Floor($n.Length / 3) * 3
+          $b64 = @(foreach ($c in $cases) { [Convert]::ToBase64String($L.GetBytes($c.Substring(0, $full))) })
+          function Get-Hits([byte[]]$raw, [int]$depth) {
+            $s = $L.GetString($raw); $h = 0
+            foreach ($p in $pats) {
+              $i = $s.IndexOf($p[0], [StringComparison]::Ordinal)
+              while ($i -ge 0) {
+                if ($i -lt $p[1] -or $s[$i - $p[1]] -notmatch '[A-Za-z0-9_]') { $h++ }
+                $i = $s.IndexOf($p[0], $i + 1, [StringComparison]::Ordinal)
+              }
+            }
+            foreach ($b in $b64) { $i = $s.IndexOf($b, [StringComparison]::Ordinal); while ($i -ge 0) { $h++; $i = $s.IndexOf($b, $i + 1, [StringComparison]::Ordinal) } }
+            if ($depth -lt 2 -and $raw.Length -ge 4 -and $raw[0] -eq 0x50 -and $raw[1] -eq 0x4B -and $raw[2] -eq 3 -and $raw[3] -eq 4) {
+              $za = [IO.Compression.ZipArchive]::new([IO.MemoryStream]::new($raw), [IO.Compression.ZipArchiveMode]::Read)
+              try {
+                foreach ($e in $za.Entries) {
+                  if ($e.Length -le 0 -or $e.Length -gt 300MB) { continue }
+                  $ms = [IO.MemoryStream]::new(); $es = $e.Open()
+                  try { $es.CopyTo($ms) } finally { $es.Dispose() }
+                  $h += Get-Hits $ms.ToArray() ($depth + 1)
+                }
+              } finally { $za.Dispose() }
+            } elseif ($depth -lt 2 -and $raw.Length -ge 2 -and $raw[0] -eq 0x1F -and $raw[1] -eq 0x8B) {
+              $ms = [IO.MemoryStream]::new()
+              $gz = [IO.Compression.GZipStream]::new([IO.MemoryStream]::new($raw), [IO.Compression.CompressionMode]::Decompress)
+              try { $gz.CopyTo($ms) } finally { $gz.Dispose() }
+              $h += Get-Hits $ms.ToArray() ($depth + 1)
+            }
+            return $h
+          }
+          $globs = @('LatihasChocobo.zip', './bin/LatihasChocobo/LatihasChocobo.json')
+          $root = (Get-Location).Path
+          $rxs = @(foreach ($g in $globs) { '^' + [Regex]::Escape($g.Replace('\', '/')).Replace('\*\*/', '(?:.*/)?').Replace('\*\*', '.*').Replace('\*', '[^/]*').Replace('\?', '[^/]') + '$' })
+          $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object {
+            $rel = $_.FullName.Substring($root.Length).TrimStart([char[]]'\/').Replace('\', '/')
+            if ($rel -notmatch '(^|/)\.git/' -and @($rxs | Where-Object { $rel -match $_ }).Count -gt 0) { $_.FullName }
+          })
+          if ($files.Count -eq 0) { throw 'leak guard matched no release files; refusing to upload' }
+          $bad = 0
+          foreach ($f in $files) {
+            $c = Get-Hits ([IO.File]::ReadAllBytes($f)) 0
+            if ($c -gt 0) { $bad++; Write-Host "::error::leak guard hit: $([IO.Path]::GetFileName($f)) real=$c" }
+          }
+          if ($bad -gt 0) { throw "leak guard blocked $bad file(s)" }
+          Write-Host "leak guard clean: $($files.Count) file(s)"
+      - name: Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Release ${{ github.ref_name }}
+          files: |
+            LatihasChocobo.zip
+            ./bin/LatihasChocobo/LatihasChocobo.json
+          generate_release_notes: true
+
+# 2026-08-16: repo 重建後 workflow_dispatch-only workflow 未被 Actions 重新註冊,touch 本檔強制重掃
+# workflow re-registration trigger 2026-10-26T18:10:22Z
