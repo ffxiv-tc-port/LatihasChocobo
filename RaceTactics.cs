@@ -7,6 +7,8 @@ namespace LatihasChocobo;
 // - 道具／能力編號＝台服 ChocoboRaceItem／ChocoboRaceAbility 的 row id；圖示對照由探針對 exd-tc 7.30 校準。
 // - 能力每場只能用一次（陸行鳥乙太藥說明「將一個已使用的能力恢復」），所以規則是「等到值得才用」。
 // - 回傳的 Reason 一律是字串常值，每幀呼叫不配置。
+// - Progress＝已跑的路程 %（0＝起跑、100＝終點），來源是任務清單的「進度：N%」；-1＝本場還沒讀到。
+//   體力 -1＝本場還沒讀到。比較式都寫成 >=／<=，-1 自然落在「不到門檻」那邊。
 
 [Flags]
 internal enum RaceStatus : ushort {
@@ -47,6 +49,12 @@ internal static class RaceTactics {
 	public const float NearRange = 10f, AheadRange = 60f, AheadCloseRange = 8f, AheadCloseLateral = 2.5f;
 	public const float BehindRange = 20f, CofferRange = 30f, CofferLateral = 8f;
 	public const float MaxHoldSeconds = 30f, DumpProgress = 95f, ParadigmHoldSeconds = 5f;
+	// 配速門檻取自 Saucy（wahcobo）：體力＋進度 ≥100 才開始加速，加速中掉到 88→99（隨進度上升）以下才放開，47% 起全開。
+	public const float PaceStartBudget = 100f, PaceKeepStart = 88f, PaceKeepEnd = 99f, PaceFinal = 47f, PaceEmptyHp = 3f;
+	// 超級衝刺：體力夠撐到終點（每 1% 路程約耗 SuperSprintHpPerProgress 體力，實測下限）才提早用；否則留到終盤。
+	public const float SuperSprintEarliest = 50f, SuperSprintHpPerProgress = 3f, SuperSprintLate = 85f;
+	// 進賽道後這麼多秒內，本場第一筆超過 StaleProgressMax 的進度當成舊畫面殘留。
+	public const float StaleProgressSeconds = 3f, StaleProgressMax = 20f;
 
 	public static readonly int[] ItemIcons = [70101, 70102, 70104, 70105, 70108, 70107, 70109, 70103, 70106, 70110, 70111, 70112];
 
@@ -105,6 +113,33 @@ internal static class RaceTactics {
 			v = v * 10 + (c - '0');
 		}
 		return name.Length == 6 || name[6] is (byte)'.' or (byte)'_' ? v : -1;
+	}
+
+	/// <summary>任務清單文字「進度：N%」→ 已跑的路程 N（遊戲顯示的就是已跑的，越跑越大）；不是這行或讀不出回 false。</summary>
+	public static bool ParseTodoProgress(ReadOnlySpan<char> text, out int pct) {
+		pct = 0;
+		const string prefix = "進度：";
+		// 最後一字是百分號（全形或半形都照舊做法直接去掉，不比對）。
+		if (!text.StartsWith(prefix) || text.Length < prefix.Length + 2) return false;
+		return int.TryParse(text[prefix.Length..^1], out pct) && pct is >= 0 and <= 100;
+	}
+
+	public static bool AcceptProgressReading(int pct, bool firstThisRace, float secondsSinceRaceEntry) =>
+		!(firstThisRace && secondsSinceRaceEntry < StaleProgressSeconds && pct > StaleProgressMax);
+
+	/// <summary>
+	/// 配速：這一幀要不要按住加速。<paramref name="sprinting"/>＝上一幀的決定（遲滯用）。
+	/// 體力或進度不知道＝Unknown，呼叫端照舊做法。刻意不看「超速」：ChocoboPilot 實測躲超速損失的時間比省下的體力多。
+	/// </summary>
+	public static TacticDecision DecidePace(float hp, float progress, RaceStatus status, bool sprinting) {
+		if (hp < 0 || progress < 0) return TacticDecision.Unknown;
+		if ((status & (RaceStatus.Tireless | RaceStatus.SuperSprint)) != 0) return new(true, "體力消耗無效或超級衝刺中");
+		if (progress >= PaceFinal) return new(true, "終盤全開");
+		if (hp <= PaceEmptyHp) return new(false, "體力見底");
+		var run = progress / 100f;
+		var keep = PaceKeepStart + (PaceKeepEnd - PaceKeepStart) * run * run;
+		return hp + progress >= (sprinting ? keep : PaceStartBudget)
+			? new(true, "體力＋進度足夠") : new(false, "保留體力");
 	}
 
 	public static TacticDecision DecideItem(int itemId, in RaceSituation s) {
@@ -192,8 +227,11 @@ internal static class RaceTactics {
 				return s.RivalAhead ? new(true, "前方有對手") : TacticDecision.Wait;
 			case 19: // 鳥羽結界
 				return s.RivalsNear >= 1 ? new(true, "附近有對手") : TacticDecision.Wait;
-			case 20: // 超級衝刺：直到體力歸零，留給終盤
-				return s.Progress >= 80 ? new(true, "終盤") : TacticDecision.Wait;
+			case 20: // 超級衝刺：持續到體力歸零，太早開＝後半段沒體力
+				if (s.Hp <= 0) return TacticDecision.Wait;
+				if (s.Progress >= SuperSprintEarliest && s.Hp >= SuperSprintHpPerProgress * (100f - s.Progress))
+					return new(true, "體力夠超級衝刺到終點");
+				return s.Progress >= SuperSprintLate ? new(true, "終盤") : TacticDecision.Wait;
 			default:
 				return TacticDecision.Wait;
 		}

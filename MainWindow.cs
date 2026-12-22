@@ -327,9 +327,17 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					ImGui.TextColored(new Vector4(1f, 0.6f, 0f, 1f), "讀不到陸行鳥競賽資訊（遊戲改版後位址對不上）：等級、經驗、屬性無法顯示，40 級自動停止也不會作用。");
 				}
 				if (ImGui.InputInt("按鍵時長(ms)", ref Configuration.PressMs)) { Configuration.Normalize(); Configuration.Save(); }
+				if (ImGui.Checkbox("配速看體力與進度", ref Configuration.SmartPacing)) Configuration.Save();
+				TcUi.InfoMarker("體力％＋進度％ 夠 100 才按住加速，加速中掉到 88～99 以下就放開；跑到 47% 起全開；體力消耗無效或超級衝刺中一律按住。體力或進度還沒讀到時照舊做法。開著時下面三項「超速」設定不使用；關掉＝舊做法（看超速圖示放開加速）。");
+				var smartPacing = Configuration.SmartPacing;
+				if (smartPacing) ImGui.BeginDisabled();
 				if (ImGui.InputFloat("超速也加速機率", ref Configuration.SpeedHighW, 1)) Configuration.Save();
+				if (smartPacing) TcUi.HoverTip("「配速看體力與進度」開著時不使用這一項；關掉配速才照這裡的設定加速。");
 				if (ImGui.Checkbox("低體力/路長禁用超速加速", ref Configuration.DisableSpeedUpWhenLowHP)) Configuration.Save();
+				if (smartPacing) TcUi.HoverTip("「配速看體力與進度」開著時不使用這一項；關掉配速才照這裡的設定加速。");
 				if (ImGui.Checkbox("高體力/路長強制超速加速(後25%)", ref Configuration.EnableSpeedUpWhenHighHP)) Configuration.Save();
+				if (smartPacing) TcUi.HoverTip("「配速看體力與進度」開著時不使用這一項；關掉配速才照這裡的設定加速。");
+				if (smartPacing) ImGui.EndDisabled();
 				if (ImGui.Checkbox("自動使用道具", ref Configuration.AutoUseItem)) Configuration.Save();
 				if (ImGui.Checkbox("道具／技能看時機使用", ref Configuration.SmartItemSkill)) Configuration.Save();
 				TcUi.InfoMarker("依道具與能力的種類和當下局面才使用：回體力的等體力低（且不溢補）、攻擊前方的等前方有對手、解除弱化的等身上有弱化、超級衝刺留到終盤；前方快撿到道具箱、持有超過 30 秒或接近終點時直接用掉。認不出種類時照舊做法。關掉＝舊做法（道具拿到就用、技能 2 每 20 秒）。技能 3 只在這個模式下使用（按鍵在「按鍵」頁）。");
@@ -340,10 +348,9 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				if (Configuration.SmartItemSkill)
 					ImGui.TextDisabled($"看時機：道具 {(SlotItem < 0 ? "?" : SlotItem.ToString())}　技能 2 {(SlotAbility2 > 0 ? SlotAbility2.ToString() : "?")}　技能 3 {(SlotAbility3 > 0 ? SlotAbility3.ToString() : "?")}");
 				var (tPct, remU, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, ObjectTable.LocalPlayer!.Position);
-				var progressStr = totU > 0
-					? $"路程：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u"
-					: $"路程(UI)：{RacePercent}%";
-				ImGui.Text($"體力：{HpPercent} / {progressStr} / 速度：{CurrentSpeed:F1} u/s");
+				var progressStr = (RaceProgressPct < 0 ? "進度：?" : $"進度：{RaceProgressPct:F0}%（剩餘 {RaceRemainingPct}%）")
+					+ (totU > 0 ? $" / 賽道記憶估計：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u" : "");
+				ImGui.Text($"體力：{(HpPercent < 0 ? "?" : $"{HpPercent:F0}")} / {progressStr} / 速度：{CurrentSpeed:F1} u/s");
 			var jumpLead = CurrentSpeed > 1f ? CurrentSpeed * Configuration.JumpPeakTime : Configuration.JumpPeakTime;
 			ImGui.TextDisabled($"跳躍：峰值時間 {Configuration.JumpPeakTime:F2}s  峰值高度 {Configuration.JumpPeakHeight:F2}u  預判距離 {jumpLead:F1}u");
 				List<string[]> data = [];

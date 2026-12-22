@@ -17,6 +17,7 @@ using System.Runtime.InteropServices;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using static LatihasChocobo.Constant;
 
@@ -70,12 +71,22 @@ public sealed class Plugin : IDalamudPlugin {
 	};
 	private static readonly Dictionary<int, long> PressTime = new();
 	internal static bool speedHigh, canUseItem, L, H;
-	internal static float HpPercent;
-	internal static int RacePercent;
+	// -1＝本場還沒讀到（進賽道時重設，不沿用上一場的值）。
+	internal static float HpPercent = -1;
+	// 任務清單的「進度」是已跑的路程；舊配速 L／H 比的是剩餘（＝100−已跑）。
+	internal static float RaceProgressPct = -1;
+	internal static int RaceRemainingPct = 100;
+	private static long _raceEnteredTicks;
+	// 配速：上一幀是否按住加速（遲滯）；_paceState 只用來在切換時記一行（-1 未記、0 放開、1 加速、2 照舊做法）。
+	private static bool _paceSprinting;
+	private static int _paceState = -1;
+	private static float _superSprintFromProgress = -1, _superSprintFromHp;
 	private static long _lastItemUse;
 	private static long LastPress2;
 	// 看時機使用（SmartItemSkill）：每幀從技能列重認的格位內容；-1／0＝這一幀認不出。
 	internal static int SlotItem = -1, SlotAbility2, SlotAbility3;
+	// 3 號格的原始圖示（診斷技能 3 認不出用）：-1＝讀不到材質、-2＝找不到按鍵 3 的格。
+	private static int SlotIcon3Raw = -2;
 	private static int _heldItemId;
 	private static long _heldItemSince;
 	private static readonly long[] _abilityLastPress = new long[2];
@@ -563,6 +574,7 @@ public sealed class Plugin : IDalamudPlugin {
 	private static unsafe void ReadRaceSlots() {
 		SlotItem = -1;
 		SlotAbility2 = SlotAbility3 = 0;
+		SlotIcon3Raw = -2;
 		try {
 			var bar = (AtkUnitBase*)GameGui.GetAddonByName("_ActionBar", 1).Address;
 			if (bar == null || bar->UldManager.NodeList == null) return;
@@ -577,6 +589,7 @@ public sealed class Plugin : IDalamudPlugin {
 				var hint = HintOf(FindFirstNodeByType(slot->UldManager, (int)NodeType.Text));
 				if (hint == 0 || hint != h1 && hint != h2 && hint != h3) continue;
 				var icon = SlotIconId(slot);
+				if (hint == h3) SlotIcon3Raw = icon;
 				if (icon < 0) continue;
 				if (hint == h1) SlotItem = RaceTactics.ItemFromIcon(icon);
 				else if (hint == h2) SlotAbility2 = RaceTactics.AbilityFromIcon(icon);
@@ -609,7 +622,7 @@ public sealed class Plugin : IDalamudPlugin {
 			if (st > 0) {
 				if (_actionStatusEverReady || progress < 30) return false;
 				_actionStatusDistrust = true;
-				Log.Info($"[Tactics] 本場到進度 {progress:F0}% 遊戲都沒回報能力可用（狀態碼 {st}），改用「按過沒」判斷，按過的隔 20 秒再試");
+				Log.Info($"[Tactics] 本場到進度 {progress:F0}%（剩餘 {RaceRemainingPct}%）遊戲都沒回報能力可用（狀態碼 {st}），改用「按過沒」判斷，按過的隔 20 秒再試");
 			}
 		}
 		return !_abilityPressed[idx] || now - _abilityLastPress[idx] > 200_000_000L;
@@ -654,10 +667,12 @@ public sealed class Plugin : IDalamudPlugin {
 	/// <summary>
 	/// 看時機使用道具與能力。回傳值＝技能 2 是否照舊做法按（只有 2 號格認不出時才用得到）。
 	/// </summary>
-	private static bool TickTactics(IGameObject player, float progress, long now, bool smartItem, bool legacySkill2) {
-		var s = new RaceSituation { Hp = HpPercent, Progress = progress, SpeedHigh = speedHigh };
-		s.Status = ReadRaceStatus(player, out s.StatusKnown);
+	private static bool TickTactics(IGameObject player, float progress, RaceStatus status, bool statusKnown, long now, bool smartItem, bool legacySkill2) {
+		var s = new RaceSituation { Hp = HpPercent, Progress = progress, SpeedHigh = speedHigh, Status = status, StatusKnown = statusKnown };
 		_raceStatusSeen |= s.Status;
+		TrackSuperSprint(s);
+		// 體力還沒讀到（進賽道到參數列出現之間）：不做任何決定，免得把 -1 當成體力見底。
+		if (s.Hp < 0) return SlotAbility2 <= 0 && legacySkill2;
 		ScanRaceObjects(player, ref s);
 		if (SlotItem != _heldItemId) {
 			_heldItemId = SlotItem;
@@ -670,7 +685,7 @@ public sealed class Plugin : IDalamudPlugin {
 		s.AnyAbilitySpent = _abilityPressed[0] && SlotAbility2 > 0 && !ready2 || _abilityPressed[1] && SlotAbility3 > 0 && !ready3;
 		if (!_slotLayoutLogged && progress >= 10) {
 			_slotLayoutLogged = true;
-			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{AbilityLabel(SlotAbility3)}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）");
+			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{AbilityLabel(SlotAbility3)}（圖示 {SlotIcon3Raw}：-1＝讀不到材質、-2＝找不到按鍵 3 的格）；寵物熱鍵列 {PetHotbarSummary()}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）");
 		}
 
 		var item = smartItem ? RaceTactics.DecideItem(SlotItem, s) : TacticDecision.Wait;
@@ -702,7 +717,56 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	private static void LogTactic(string slot, string name, in RaceSituation s, string reason) =>
-		Log.Info($"[Tactics] 使用{slot}「{name}」：體力 {s.Hp:F0}%、進度 {s.Progress:F0}%、加速狀態 {(s.SpeedHigh ? "是" : "否")}、身上 {(s.StatusKnown ? s.Status.ToString() : "讀不到")}、附近對手 {s.RivalsNear}、前方{(s.RivalAhead ? "有" : "無")}對手、後方{(s.RivalBehindNear ? "有" : "無")}對手、前方道具箱 {(s.CofferAhead ? "有" : "無")}、道具已持有 {s.ItemHeldSeconds:F0} 秒；理由：{reason}");
+		Log.Info($"[Tactics] 使用{slot}「{name}」：體力 {s.Hp:F0}%、進度 {ProgressText(s.Progress)}（剩餘 {RemainingText(s.Progress)}）、超速 {(s.SpeedHigh ? "是" : "否")}、身上 {(s.StatusKnown ? s.Status.ToString() : "讀不到")}、附近對手 {s.RivalsNear}、前方{(s.RivalAhead ? "有" : "無")}對手、後方{(s.RivalBehindNear ? "有" : "無")}對手、前方道具箱 {(s.CofferAhead ? "有" : "無")}、道具已持有 {s.ItemHeldSeconds:F0} 秒；理由：{reason}");
+
+	private static string ProgressText(float progress) => progress < 0 ? "?" : $"{progress:F0}%";
+	private static string RemainingText(float progress) => progress < 0 ? "?" : $"{100f - progress:F0}%";
+
+	/// <summary>配速看時機：回傳這一幀要不要按住加速；體力或進度不知道就回 <paramref name="legacyHold"/>（舊做法）。只在狀態切換時記一行。</summary>
+	private static bool TickPace(bool legacyHold, RaceStatus status, float progress) {
+		var d = RaceTactics.DecidePace(HpPercent, progress, status, _paceSprinting);
+		var state = d.Fallback ? 2 : d.Use ? 1 : 0;
+		if (state != _paceState) {
+			_paceState = state;
+			if (d.Fallback)
+				Log.Info($"[Tactics] 配速：體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、進度 {ProgressText(progress)} 還沒讀到，暫時照舊做法");
+			else
+				Log.Info($"[Tactics] 配速：{(d.Use ? "按住加速" : "放開加速")}：體力 {HpPercent:F0}%、進度 {ProgressText(progress)}（剩餘 {RemainingText(progress)}）、身上 {status}；理由：{d.Reason}");
+		}
+		if (d.Fallback) return legacyHold;
+		_paceSprinting = d.Use;
+		return d.Use;
+	}
+
+	// 超級衝刺每 1% 路程耗多少體力沒有官方數字：每次結束記一行實測，用來校正 RaceTactics.SuperSprintHpPerProgress。
+	private static void TrackSuperSprint(in RaceSituation s) {
+		if (!s.StatusKnown) return;
+		var on = s.Has(RaceStatus.SuperSprint);
+		if (on && _superSprintFromProgress < 0 && s.Progress >= 0) {
+			_superSprintFromProgress = s.Progress;
+			_superSprintFromHp = s.Hp;
+		} else if (!on && _superSprintFromProgress >= 0) {
+			var dist = s.Progress - _superSprintFromProgress;
+			Log.Info($"[Tactics] 超級衝刺結束：進度 {_superSprintFromProgress:F0}%→{ProgressText(s.Progress)}、體力 {_superSprintFromHp:F0}%→{s.Hp:F0}%（每 1% 路程約耗體力 {(dist > 0 ? $"{(_superSprintFromHp - s.Hp) / dist:F1}" : "?")}）");
+			_superSprintFromProgress = -1;
+		}
+	}
+
+	// 診斷用：寵物熱鍵列（比賽中＝賽鳥技能列）前 4 格的種類與編號，只在每場一次的技能列 log 呼叫。
+	private static unsafe string PetHotbarSummary() {
+		try {
+			var hb = RaptureHotbarModule.Instance();
+			if (hb == null) return "讀不到";
+			var sb = new System.Text.StringBuilder();
+			for (var i = 0; i < 4; i++) {
+				ref var slot = ref hb->PetHotbar.Slots[i];
+				sb.Append(i == 0 ? "" : "、").Append((int)slot.CommandType).Append(':').Append(slot.CommandId);
+			}
+			return sb.ToString();
+		} catch (InvalidOperationException) {
+			return "讀不到";
+		}
+	}
 
 	private static string ItemName(int id) {
 		var name = DataManager.GetExcelSheet<Lumina.Excel.Sheets.ChocoboRaceItem>().GetRowOrDefault((uint)id)?.Name.ExtractText();
@@ -723,6 +787,12 @@ public sealed class Plugin : IDalamudPlugin {
 		_actionStatusEverReady = _actionStatusDistrust = false;
 		_slotLayoutLogged = false;
 		_raceStatusSeen = RaceStatus.None;
+		HpPercent = -1;
+		RaceProgressPct = -1;
+		RaceRemainingPct = 100;
+		_paceSprinting = false;
+		_paceState = -1;
+		_superSprintFromProgress = -1;
 	}
 
 	/// <summary>
@@ -905,8 +975,8 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	/// <summary>
-	/// 從 <c>_ToDoList</c> 讀賽道進度百分比。🔴 每幀路徑，取不到就沿用前一次的
-	/// <see cref="RacePercent"/>（不歸零 —— 歸零會被當成「剛起跑」而改變技能與轉向判斷）。
+	/// 從 <c>_ToDoList</c> 讀已跑的路程百分比。🔴 每幀路徑，取不到就沿用本場前一次讀到的值；
+	/// 進賽道時重設成「不知道」，本場第一筆若像舊畫面殘留就不收（<see cref="RaceTactics.AcceptProgressReading"/>）。
 	/// </summary>
 	private static unsafe void UpdateRacePercent() {
 		var found = false;
@@ -918,8 +988,11 @@ public sealed class Plugin : IDalamudPlugin {
 			foreach (var NodeText in AllAtkUnitBaseByType(component->UldManager, (int)NodeType.Text)) {
 				var str = TextOfNode(NodeText.Node);
 				if (!str.StartsWith("進度：")) continue;
-				// 「進度：」3 字 + 至少 1 位數字 + 結尾的 '%'。解析失敗沿用前值。
-				if (str.Length >= 5 && int.TryParse(str[3..^1], out var pct)) RacePercent = 100 - pct;
+				if (RaceTactics.ParseTodoProgress(str, out var pct)
+				    && RaceTactics.AcceptProgressReading(pct, RaceProgressPct < 0, (NowTicks() - _raceEnteredTicks) / 10_000_000f)) {
+					RaceProgressPct = pct;
+					RaceRemainingPct = 100 - pct;
+				}
 				found = true;
 				break;
 			}
@@ -1088,20 +1161,23 @@ public sealed class Plugin : IDalamudPlugin {
 		// 按鍵不會卡住 —— 離開賽道時 TerritoryChanged 已經負責放開 PressTime 裡的所有鍵。
 		var player = ObjectTable.LocalPlayer;
 		if (player == null) return;
-		// 優先用賽道路程計算實際進度，無資料才退回 UI 百分比
-		var (tPct, _, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, player.Position);
-		var progressPct = totU > 200f ? tPct : RacePercent;
+		// 進度只用遊戲任務清單的值：賽道記憶的路徑常是半段（排序斷掉），會把中段算成終點。
+		var progressPct = RaceProgressPct;
 		var useSkill2 = skill2Cooldown && (HpPercent > 70 || progressPct > 75) && progressPct > 5;
-		if (smart) useSkill2 = TickTactics(player, progressPct, nowTicks, smartItem, useSkill2);
+		var status = RaceStatus.None;
+		var statusKnown = false;
+		if (smart || Configuration.SmartPacing) status = ReadRaceStatus(player, out statusKnown);
+		if (smart) useSkill2 = TickTactics(player, progressPct, status, statusKnown, nowTicks, smartItem, useSkill2);
 		if (useSkill2) {
 			LastPress2 = nowTicks;
 			// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
 			PressTime[Configuration.KC_2] = nowTicks;
 			KeyDown(Configuration.KC_2);
 		}
-		L = Configuration.DisableSpeedUpWhenLowHP && HpPercent < RacePercent;
-		H = Configuration.EnableSpeedUpWhenHighHP && HpPercent - RacePercent >= 5;
+		L = Configuration.DisableSpeedUpWhenLowHP && HpPercent < RaceRemainingPct;
+		H = Configuration.EnableSpeedUpWhenHighHP && HpPercent - RaceRemainingPct >= 5;
 		var notSpeedHigh = !speedHigh || _random.NextDouble() * 100 < Configuration.SpeedHighW && !L || H;
+		if (Configuration.SmartPacing) notSpeedHigh = TickPace(notSpeedHigh, status, progressPct);
 		// 不用 LINQ：捕獲 nowTicks 的 lambda 會讓編譯器在方法開頭就配置閉包，沒在比賽的每一幀也付。
 		foreach (var (code, pressedAt) in PressTime) {
 			if (nowTicks - pressedAt <= PRESS_TIME) continue;
@@ -1245,6 +1321,7 @@ public sealed class Plugin : IDalamudPlugin {
 			if (Configuration.BoundaryMode) TrackMemory.StartBoundaryRace();
 			else TrackMemory.StartRace();
 			ResetTactics();
+			_raceEnteredTicks = NowTicks();
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
@@ -1272,7 +1349,7 @@ public sealed class Plugin : IDalamudPlugin {
 					TrackMemory.EndRace(_raceStartTerritory);
 				}
 				if (Configuration.SmartItemSkill && _slotLayoutLogged)
-					Log.Info($"[Tactics] 本場身上出現過的賽鳥狀態：{_raceStatusSeen}；遊戲能力狀態{(_actionStatusDistrust ? "不可信，改用按過沒" : _actionStatusEverReady ? "正常" : "沒回報過可用")}");
+					Log.Info($"[Tactics] 本場身上出現過的賽鳥狀態：{_raceStatusSeen}；遊戲能力狀態{(_actionStatusDistrust ? "不可信，改用按過沒" : _actionStatusEverReady ? "正常" : "沒回報過可用")}；最後讀到進度 {ProgressText(RaceProgressPct)}");
 				ResetTactics();
 				_raceStartTerritory = 0;
 			}
