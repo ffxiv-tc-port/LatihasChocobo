@@ -341,12 +341,21 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				if (ImGui.Checkbox("自動使用道具", ref Configuration.AutoUseItem)) Configuration.Save();
 				if (ImGui.Checkbox("道具／技能看時機使用", ref Configuration.SmartItemSkill)) Configuration.Save();
 				TcUi.InfoMarker("依道具與能力的種類和當下局面才使用：回體力的等體力低（且不溢補）、攻擊前方的等前方有對手、解除弱化的等身上有弱化、超級衝刺留到終盤；前方快撿到道具箱、持有超過 30 秒或接近終點時直接用掉。認不出種類時照舊做法。關掉＝舊做法（道具拿到就用、技能 2 每 20 秒）。技能 3 只在這個模式下使用（按鍵在「按鍵」頁）。");
+				if (ImGui.Checkbox("道具／技能直接觸發熱鍵列", ref Configuration.DirectHotbar)) Configuration.Save();
+				TcUi.InfoMarker("比賽中的道具與技能直接觸發熱鍵列上那一格（和用滑鼠點一樣，由遊戲自己驗證），不送按鍵，遊戲視窗不在前景也能用；格子的內容也改從熱鍵列讀，不靠圖示。找不到遊戲函式或熱鍵列上沒有賽鳥格子時，改用送鍵並在聊天欄提示一次。關掉＝一律送鍵（需要遊戲在前景）。");
 				if (ImGui.Checkbox("滿級模式", ref Configuration.MaxLevelMode)) Configuration.Save();
 				ImGui.Separator();
 				ImGui.Text($"可使用物品：{(canUseItem ? "是" : "否")}。超速：{(speedHigh ? "是" : "否")}。L:{L}。H:{H}");
 				ImGui.TextDisabled($"道具材質：{CanUseItemDebug}");
 				if (Configuration.SmartItemSkill)
 					ImGui.TextDisabled($"看時機：道具 {(SlotItem < 0 ? "?" : SlotItem.ToString())}　技能 2 {(SlotAbility2 > 0 ? SlotAbility2.ToString() : "?")}　技能 3 {(SlotAbility3 > 0 ? SlotAbility3.ToString() : "?")}");
+				if (Configuration.DirectHotbar)
+					ImGui.TextDisabled($"熱鍵列：{RaceHotbar.LastStatus switch {
+						RaceHotbar.ReadStatus.Ok => $"道具格 {RaceHotbar.ItemSlot}（{RaceHotbar.Item}）、技能格 {RaceHotbar.Ability2Slot}（{RaceHotbar.Ability2}）／{RaceHotbar.Ability3Slot}（{RaceHotbar.Ability3}）",
+						RaceHotbar.ReadStatus.NoRaceSlots => "沒有賽鳥格子（比賽中才會有）",
+						RaceHotbar.ReadStatus.NoFunction => "觸發函式找不到，改用送鍵",
+						_ => "?（比賽中才讀）",
+					}}");
 				var (tPct, remU, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, ObjectTable.LocalPlayer!.Position);
 				var progressStr = (RaceProgressPct < 0 ? "進度：?" : $"進度：{RaceProgressPct:F0}%（剩餘 {RaceRemainingPct}%）")
 					+ (totU > 0 ? $" / 賽道記憶估計：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u" : "");

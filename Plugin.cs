@@ -20,6 +20,7 @@ using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using static LatihasChocobo.Constant;
+using HotbarSlotType = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlotType;
 
 namespace LatihasChocobo;
 
@@ -94,6 +95,8 @@ public sealed class Plugin : IDalamudPlugin {
 	// 本場 GetActionStatus 有沒有回過「可用」；到 30% 都沒有＝不信它，改用自己記的「按過沒」。
 	private static bool _actionStatusEverReady, _actionStatusDistrust;
 	private static bool _slotLayoutLogged;
+	// 直接觸發熱鍵列退回送鍵的提示：每次「開始」後最多一次。
+	private static bool _hotbarNoticeShown;
 	private static RaceStatus _raceStatusSeen;
 	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
@@ -201,6 +204,7 @@ public sealed class Plugin : IDalamudPlugin {
 		ClearStopLatch(why);
 		if (SessionActive) return;
 		SessionActive = true;
+		_hotbarNoticeShown = false;
 		Log.Info($"[Session] 本次執行開始（{why}）");
 	}
 
@@ -667,7 +671,7 @@ public sealed class Plugin : IDalamudPlugin {
 	/// <summary>
 	/// 看時機使用道具與能力。回傳值＝技能 2 是否照舊做法按（只有 2 號格認不出時才用得到）。
 	/// </summary>
-	private static bool TickTactics(IGameObject player, float progress, RaceStatus status, bool statusKnown, long now, bool smartItem, bool legacySkill2) {
+	private static bool TickTactics(IGameObject player, float progress, RaceStatus status, bool statusKnown, long now, bool smartItem, bool legacySkill2, bool direct, bool canSendKeys) {
 		var s = new RaceSituation { Hp = HpPercent, Progress = progress, SpeedHigh = speedHigh, Status = status, StatusKnown = statusKnown };
 		_raceStatusSeen |= s.Status;
 		TrackSuperSprint(s);
@@ -685,39 +689,77 @@ public sealed class Plugin : IDalamudPlugin {
 		s.AnyAbilitySpent = _abilityPressed[0] && SlotAbility2 > 0 && !ready2 || _abilityPressed[1] && SlotAbility3 > 0 && !ready3;
 		if (!_slotLayoutLogged && progress >= 10) {
 			_slotLayoutLogged = true;
-			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{AbilityLabel(SlotAbility3)}（圖示 {SlotIcon3Raw}：-1＝讀不到材質、-2＝找不到按鍵 3 的格）；寵物熱鍵列 {PetHotbarSummary()}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）");
+			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{AbilityLabel(SlotAbility3)}（圖示 {SlotIcon3Raw}：-1＝讀不到材質、-2＝找不到按鍵 3 的格）；寵物熱鍵列 {PetHotbarSummary()}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）；直接觸發熱鍵列 {(direct ? $"道具格 {RaceHotbar.ItemSlot}、技能格 {RaceHotbar.Ability2Slot}／{RaceHotbar.Ability3Slot}" : Configuration.DirectHotbar ? $"不可用（{RaceHotbar.LastStatus}）" : "關")}");
+			if (Configuration.DirectHotbar && RaceHotbar.LastStatus == RaceHotbar.ReadStatus.NoRaceSlots) HotbarFallbackNotice("熱鍵列上沒有賽鳥的道具或技能");
 		}
 
 		var item = smartItem ? RaceTactics.DecideItem(SlotItem, s) : TacticDecision.Wait;
 		s.ItemWaiting = s.HoldingItem && !item.Use;
-		if (item.Use && Configuration.AutoUseItem && now - _lastItemUse > 20_000_000L) {
+		if (item.Use && Configuration.AutoUseItem && now - _lastItemUse > 20_000_000L
+		    && UseRaceSlot(Configuration.KC_1, direct ? RaceHotbar.ItemSlot : -1, HotbarSlotType.ChocoboRaceItem, SlotItem, canSendKeys, now, out var itemVia)) {
 			_lastItemUse = now;
-			PressTime[Configuration.KC_1] = now;
-			KeyDown(Configuration.KC_1);
-			LogTactic("道具", ItemName(SlotItem), s, item.Reason);
+			LogTactic("道具", ItemName(SlotItem), s, item.Reason, itemVia);
 		}
 		if (SlotAbility2 <= 0) return legacySkill2;
-		TickAbilitySlot(0, SlotAbility2, Configuration.KC_2, ready2, s, now, legacySkill2);
-		TickAbilitySlot(1, SlotAbility3, Configuration.KC_3, ready3, s, now, false);
+		TickAbilitySlot(0, SlotAbility2, Configuration.KC_2, direct ? RaceHotbar.Ability2Slot : -1, ready2, s, now, legacySkill2, canSendKeys);
+		TickAbilitySlot(1, SlotAbility3, Configuration.KC_3, direct ? RaceHotbar.Ability3Slot : -1, ready3, s, now, false, canSendKeys);
 		return false;
 	}
 
-	private static void TickAbilitySlot(int idx, int abilityId, int key, bool ready, in RaceSituation s, long now, bool legacyCond) {
+	private static void TickAbilitySlot(int idx, int abilityId, int key, int hotbarIndex, bool ready, in RaceSituation s, long now, bool legacyCond, bool canSendKeys) {
 		if (abilityId <= 0 || !ready) return;
 		var d = RaceTactics.DecideAbility(abilityId, s);
 		// 判斷不了（讀不到身上狀態）：2 號格照舊做法的條件，3 號格舊做法本來不按、維持不按。
 		if (d.Fallback) d = legacyCond ? new TacticDecision(true, "讀不到身上狀態，照舊做法") : TacticDecision.Wait;
 		if (!d.Use || now - _abilityLastPress[idx] < 20_000_000L) return;
+		if (!UseRaceSlot(key, hotbarIndex, HotbarSlotType.ChocoboRaceAbility, abilityId, canSendKeys, now, out var via)) return;
 		_abilityLastPress[idx] = now;
 		_abilityPressed[idx] = true;
 		if (idx == 0) LastPress2 = now;
-		PressTime[key] = now;
-		KeyDown(key);
-		LogTactic(idx == 0 ? "技能 2" : "技能 3", AbilityLabel(abilityId), s, d.Reason);
+		LogTactic(idx == 0 ? "技能 2" : "技能 3", AbilityLabel(abilityId), s, d.Reason, via);
 	}
 
-	private static void LogTactic(string slot, string name, in RaceSituation s, string reason) =>
-		Log.Info($"[Tactics] 使用{slot}「{name}」：體力 {s.Hp:F0}%、進度 {ProgressText(s.Progress)}（剩餘 {RemainingText(s.Progress)}）、超速 {(s.SpeedHigh ? "是" : "否")}、身上 {(s.StatusKnown ? s.Status.ToString() : "讀不到")}、附近對手 {s.RivalsNear}、前方{(s.RivalAhead ? "有" : "無")}對手、後方{(s.RivalBehindNear ? "有" : "無")}對手、前方道具箱 {(s.CofferAhead ? "有" : "無")}、道具已持有 {s.ItemHeldSeconds:F0} 秒；理由：{reason}");
+	/// <summary>
+	/// 道具／技能的唯一送出點：熱鍵列那一格認得出就直接觸發（不需前景），否則送鍵（要 <paramref name="canSendKeys"/>）。
+	/// 回 false＝這一幀沒送出，呼叫端不記「按過」。
+	/// </summary>
+	private static bool UseRaceSlot(int key, int hotbarIndex, HotbarSlotType type, int id, bool canSendKeys, long now, out string via) {
+		if (hotbarIndex >= 0 && RaceHotbar.Execute(hotbarIndex, type, id)) {
+			via = "熱鍵列";
+			return true;
+		}
+		via = "送鍵";
+		if (!canSendKeys) return false;
+		PressTime[key] = now;
+		KeyDown(key);
+		return true;
+	}
+
+	// 回 true＝這一幀道具／技能可以直接觸發熱鍵列。函式或模組拿不到＝退回送鍵並提示；格子還沒出現（開場）不提示。
+	private static bool ReadHotbar() {
+		var st = RaceHotbar.Read();
+		if (st == RaceHotbar.ReadStatus.NoFunction) HotbarFallbackNotice("遊戲的熱鍵列觸發函式找不到");
+		else if (st == RaceHotbar.ReadStatus.NoModule) HotbarFallbackNotice("讀不到熱鍵列");
+		return st == RaceHotbar.ReadStatus.Ok;
+	}
+
+	// 熱鍵列讀得到的格位蓋過技能列圖示的辨識（不靠材質，技能 3 也認得出）；讀不到的格照舊用圖示。
+	private static void OverlayHotbarSlots() {
+		if (RaceHotbar.ItemSlot >= 0) SlotItem = RaceHotbar.Item;
+		if (RaceHotbar.Ability2Slot >= 0) SlotAbility2 = RaceHotbar.Ability2;
+		if (RaceHotbar.Ability3Slot >= 0) SlotAbility3 = RaceHotbar.Ability3;
+	}
+
+	// 「開始」之後第一次退回送鍵時，聊天欄與 log 各說一次（對象、退回成什麼、原因）。
+	private static void HotbarFallbackNotice(string reason) {
+		if (_hotbarNoticeShown) return;
+		_hotbarNoticeShown = true;
+		ChatGui.Print($"[LatihasChocobo] 道具／技能沒辦法直接觸發熱鍵列（{reason}），這次改用送鍵；送鍵需要遊戲視窗在前景。");
+		Log.Information($"[Hotbar] 直接觸發熱鍵列不可用，改用送鍵：{reason}");
+	}
+
+	private static void LogTactic(string slot, string name, in RaceSituation s, string reason, string via) =>
+		Log.Info($"[Tactics] 使用{slot}「{name}」（{via}）：體力 {s.Hp:F0}%、進度 {ProgressText(s.Progress)}（剩餘 {RemainingText(s.Progress)}）、超速 {(s.SpeedHigh ? "是" : "否")}、身上 {(s.StatusKnown ? s.Status.ToString() : "讀不到")}、附近對手 {s.RivalsNear}、前方{(s.RivalAhead ? "有" : "無")}對手、後方{(s.RivalBehindNear ? "有" : "無")}對手、前方道具箱 {(s.CofferAhead ? "有" : "無")}、道具已持有 {s.ItemHeldSeconds:F0} 秒；理由：{reason}");
 
 	private static string ProgressText(float progress) => progress < 0 ? "?" : $"{progress:F0}%";
 	private static string RemainingText(float progress) => progress < 0 ? "?" : $"{100f - progress:F0}%";
@@ -1109,17 +1151,22 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 		var canSendKeys = TickForeground();
 		TickResultClaim();
+		var direct = Configuration.DirectHotbar && ReadHotbar();
 		// Item — check first for fastest response
 		canUseItem = CanUseItem();
 		var smart = Configuration.SmartItemSkill;
-		if (smart) ReadRaceSlots();
+		if (smart) {
+			ReadRaceSlots();
+			if (direct) OverlayHotbarSlots();
+		}
 		// 看時機模式只接手認得出來的道具格；認不出就照舊做法。
 		var smartItem = smart && SlotItem >= 0;
-		if (!smartItem && canSendKeys && Configuration.AutoUseItem && canUseItem && NowTicks() - _lastItemUse > 100_000_000L) {
-			_lastItemUse = NowTicks();
-			// 用 PressTime 機制持按 PRESS_TIME ms 後才放開，避免 0ms 按鍵被遊戲忽略
-			PressTime[Configuration.KC_1] = _lastItemUse;
-			KeyDown(Configuration.KC_1);
+		var legacyItemIndex = direct && RaceHotbar.Item > 0 ? RaceHotbar.ItemSlot : -1;
+		if (!smartItem && Configuration.AutoUseItem && (canUseItem || legacyItemIndex >= 0) && NowTicks() - _lastItemUse > 100_000_000L) {
+			var itemNow = NowTicks();
+			// 送鍵時用 PressTime 機制持按 PRESS_TIME ms 後才放開，避免 0ms 按鍵被遊戲忽略
+			if (UseRaceSlot(Configuration.KC_1, legacyItemIndex, HotbarSlotType.ChocoboRaceItem, RaceHotbar.Item, canSendKeys, itemNow, out _))
+				_lastItemUse = itemNow;
 		}
 		// End
 		try {
@@ -1149,7 +1196,8 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 		if (!canSendKeys) {
 			ReleaseHeldKeys();
-			return;
+			// 道具／技能能直接觸發熱鍵列時不需要前景：只略過下面的移動送鍵。
+			if (!direct) return;
 		}
 		// 用靜止物件計算速度
 		var nowTicks = NowTicks();
@@ -1167,13 +1215,11 @@ public sealed class Plugin : IDalamudPlugin {
 		var status = RaceStatus.None;
 		var statusKnown = false;
 		if (smart || Configuration.SmartPacing) status = ReadRaceStatus(player, out statusKnown);
-		if (smart) useSkill2 = TickTactics(player, progressPct, status, statusKnown, nowTicks, smartItem, useSkill2);
-		if (useSkill2) {
+		if (smart) useSkill2 = TickTactics(player, progressPct, status, statusKnown, nowTicks, smartItem, useSkill2, direct, canSendKeys);
+		// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
+		if (useSkill2 && UseRaceSlot(Configuration.KC_2, direct ? RaceHotbar.Ability2Slot : -1, HotbarSlotType.ChocoboRaceAbility, RaceHotbar.Ability2, canSendKeys, nowTicks, out _))
 			LastPress2 = nowTicks;
-			// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
-			PressTime[Configuration.KC_2] = nowTicks;
-			KeyDown(Configuration.KC_2);
-		}
+		if (!canSendKeys) return;
 		L = Configuration.DisableSpeedUpWhenLowHP && HpPercent < RaceRemainingPct;
 		H = Configuration.EnableSpeedUpWhenHighHP && HpPercent - RaceRemainingPct >= 5;
 		var notSpeedHigh = !speedHigh || _random.NextDouble() * 100 < Configuration.SpeedHighW && !L || H;

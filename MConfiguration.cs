@@ -19,6 +19,8 @@ public class MConfiguration : IPluginConfiguration {
 	public int KC_A = 65, KC_D = 68, KC_W = 87, KC_SPACE = 32, KC_1 = 49, KC_2 = 50, KC_3 = 51;
 	// 道具／能力依種類與局面挑時機；關掉＝舊做法（道具每 10 秒、技能 2 每 20 秒）。
 	public bool SmartItemSkill = true;
+	// 道具／技能直接觸發寵物熱鍵列那一格（不送鍵、不需前景）；找不到函式或格子時退回送鍵。關掉＝一律送鍵。
+	public bool DirectHotbar = true;
 	// 配速看體力＋進度（Saucy 做法）；開著時不使用 SpeedHighW、DisableSpeedUpWhenLowHP、EnableSpeedUpWhenHighHP。關掉＝舊做法。
 	public bool SmartPacing = true;
 	public float SpeedHighW = 5f;
