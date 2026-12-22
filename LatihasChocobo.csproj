@@ -31,6 +31,7 @@
     </None>
     <!-- BSD-3-Clause clause 2: binary redistributions (the packaged zip) must carry the notice. -->
     <Content Include="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Resources\ChocoboRoutes.bin" LogicalName="ChocoboRoutes.bin" />
   </ItemGroup>
 
   <Target Name="PersistBuildNumber" AfterTargets="Build">

@@ -25,6 +25,8 @@ public class MConfiguration : IPluginConfiguration {
 	public bool DirectMovement;
 	// 配速看體力＋進度（Saucy 做法）；開著時不使用 SpeedHighW、DisableSpeedUpWhenLowHP、EnableSpeedUpWhenHighHP。關掉＝舊做法。
 	public bool SmartPacing = true;
+	// 沒有即時物件要閃或要撿時，沿內建車道路線（彎道走內側）轉向；關掉＝舊做法（賽道記憶）。
+	public bool TrackRoutes = true;
 	public float SpeedHighW = 5f;
 	public int Version { get; set; }
 	public void Save() => Plugin.PluginInterface.SavePluginConfig(this);

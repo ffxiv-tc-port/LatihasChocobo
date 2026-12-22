@@ -12,6 +12,13 @@ that applies to that material.
   race commands through `SendEventCommand`, and the command values (accelerate 10/11, turn left 12/13,
   turn right 14/15, jump 16). The code was rewritten; `RaceDirectDrive.cs` says so in a header comment
   that points back to this notice.
+- Also taken from commit `27492e230808683fbc104e87e1c5e0b5b1191a57` (2026-12-16; the route files were last
+  changed in `6ec2064262e0ec5e49786a93638eb90dcf1c59e5`), files `Saucy/Games/ChocoboRacing/Routes/389_0.json`
+  through `391_6.json` (23 lane routes for the three race tracks). Saucy's `ChocoboRaceTrack.cs` states that
+  the lane routes come from Chocoholic by kawaii. They are converted (every second point, 5 cm grid) into
+  `Resources/ChocoboRoutes.bin`, which is embedded in the plugin; `RaceRoutes.cs` reads it. The start-area
+  no-steer circles in `RaceRoutes.cs` are Saucy's `NoSteerAreas` values. The lane-choice idea (shortest lane
+  over the next 40 yalms, change only when clearly shorter) follows Saucy's driver; the code was rewritten.
 
 ```
 BSD 3-Clause License

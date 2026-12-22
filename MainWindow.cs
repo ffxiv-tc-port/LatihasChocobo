@@ -328,7 +328,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				}
 				if (ImGui.InputInt("按鍵時長(ms)", ref Configuration.PressMs)) { Configuration.Normalize(); Configuration.Save(); }
 				if (ImGui.Checkbox("配速看體力與進度", ref Configuration.SmartPacing)) Configuration.Save();
-				TcUi.InfoMarker("體力％＋進度％ 夠 100 才按住加速，加速中掉到 88～99 以下就放開；跑到 47% 起全開；體力消耗無效或超級衝刺中一律按住。體力或進度還沒讀到時照舊做法。開著時下面三項「超速」設定不使用；關掉＝舊做法（看超速圖示放開加速）。");
+				TcUi.InfoMarker("先保證放開加速（巡航）撐得到終點，多出來的體力才按住加速；體力夠全程加速就全開，跑到 80% 起全開；體力消耗無效或超級衝刺中一律按住。每 1% 路程耗多少體力每場實測（量不夠時用上一場的值），賽後在 log 記一行體力曲線。體力或進度還沒讀到時照舊做法。開著時下面三項「超速」設定不使用；關掉＝舊做法（看超速圖示放開加速）。");
 				var smartPacing = Configuration.SmartPacing;
 				if (smartPacing) ImGui.BeginDisabled();
 				if (ImGui.InputFloat("超速也加速機率", ref Configuration.SpeedHighW, 1)) Configuration.Save();
@@ -340,7 +340,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				if (smartPacing) ImGui.EndDisabled();
 				if (ImGui.Checkbox("自動使用道具", ref Configuration.AutoUseItem)) Configuration.Save();
 				if (ImGui.Checkbox("道具／技能看時機使用", ref Configuration.SmartItemSkill)) Configuration.Save();
-				TcUi.InfoMarker("依道具與能力的種類和當下局面才使用：回體力的等體力低（且不溢補）、攻擊前方的等前方有對手、解除弱化的等身上有弱化、超級衝刺留到終盤；前方快撿到道具箱、持有超過 30 秒或接近終點時直接用掉。認不出種類時照舊做法。關掉＝舊做法（道具拿到就用、技能 2 每 20 秒）。技能 3 只在這個模式下使用（按鍵在「按鍵」頁）。");
+				TcUi.InfoMarker("依道具與能力的種類和當下局面才使用：回體力的等體力低（且不溢補）、攻擊前方的等前方有對手、解除弱化的等身上有弱化、超級衝刺留到終盤；前方路線上快撿到道具箱、持有超過 30 秒時直接用掉（治療劑、體力之藥、體力互換除外，留著等時機），接近終點時全部用掉。認不出種類時照舊做法。關掉＝舊做法（道具拿到就用、技能 2 每 20 秒）。技能 3 只在這個模式下使用（按鍵在「按鍵」頁）。");
 				if (ImGui.Checkbox("道具／技能直接觸發熱鍵列", ref Configuration.DirectHotbar)) Configuration.Save();
 				TcUi.InfoMarker("比賽中的道具與技能直接觸發熱鍵列上那一格（和用滑鼠點一樣，由遊戲自己驗證），不送按鍵，遊戲視窗不在前景也能用；格子的內容也改從熱鍵列讀，不靠圖示。找不到遊戲函式或熱鍵列上沒有賽鳥格子時，改用送鍵並在聊天欄提示一次。關掉＝一律送鍵（需要遊戲在前景）。");
 				if (ImGui.Checkbox("加速／轉向直接送指令", ref Configuration.DirectMovement)) {
@@ -348,6 +348,8 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					EnsureDirectDrive();
 				}
 				TcUi.InfoMarker("加速、轉向與跳躍改由遊戲自己的賽鳥輸入處理直接送出（和按鍵送出的指令相同），不送按鍵，遊戲視窗不在前景也能用；你自己按著方向鍵時以你的操作為準。找不到遊戲函式時改用送鍵並在聊天欄提示一次。關掉＝送鍵（需要遊戲在前景）。");
+				if (ImGui.Checkbox("沿內建賽道路線跑", ref Configuration.TrackRoutes)) Configuration.Save();
+				TcUi.InfoMarker("沒有即時要閃的障礙或要撿的道具時，沿三條賽道內建的車道路線轉向：彎道挑到前方 40 米最短的車道（內側），直路維持目前車道；起跑區不轉向。路線取自 Saucy（原作者註明來自 Chocoholic）。下一場開始生效。關掉＝舊做法（用插件自己記錄的賽道記憶）。");
 				if (ImGui.Checkbox("滿級模式", ref Configuration.MaxLevelMode)) Configuration.Save();
 				ImGui.Separator();
 				ImGui.Text($"可使用物品：{(canUseItem ? "是" : "否")}。超速：{(speedHigh ? "是" : "否")}。L:{L}。H:{H}");

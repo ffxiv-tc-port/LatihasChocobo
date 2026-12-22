@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -60,6 +60,11 @@ public sealed class Plugin : IDalamudPlugin {
 	private static short _expOnRaceEnter;
 	// 賽後一行（比較改動前後成績用）：進賽道時的 MGP（-1＝讀不到或還沒進）、結果視窗第一次出現時抄的 AtkValues。
 	private static long _mgpOnRaceEnter = -1;
+	private static readonly RouteFollower _route = new();
+	// 內建路線只解析一次；null＝還沒試，空陣列＝試過但讀不到。
+	private static RouteTrack[]? _routeTracks;
+	// 路線轉向的時間基準（開賽時刻）：float 秒數從這裡起算才夠精確。
+	private static long _routeEpochMs;
 	private static string? _resultDump;
 	private static short _expMaxOnRaceEnter;
 	private static ushort _raceStartTerritory;
@@ -182,7 +187,7 @@ public sealed class Plugin : IDalamudPlugin {
 			else Configuration.ManualStartNoticeShown = true;
 		}
 		// 重載時人在賽道上只接著記賽道資料，不自動開跑（要按「開始」）。
-		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); }
+		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); StartRoute(_raceStartTerritory); }
 		EnsureDirectDrive();
 		_stopAllProvider = PluginInterface.GetIpcProvider<string, object>(StopAllIpcName);
 		_stopAllProvider.RegisterAction(RequestStopAll);
@@ -1514,6 +1519,18 @@ public sealed class Plugin : IDalamudPlugin {
 			case Direction.Front:
 			case Direction.InValid:
 			default:
+				// 好物件就在正前方（Front）時不照路線轉，直直撿。
+				if (_route.Track != null) {
+					var steer = dir == Direction.Front ? 0 : _route.Decide(player.Position, progressPct, CurrentSpeed, (Environment.TickCount64 - _routeEpochMs) / 1000f, out _);
+					if (steer > 0) {
+						KeyUp(Configuration.KC_A);
+						TryPress(Configuration.KC_D);
+					} else if (steer < 0) {
+						KeyUp(Configuration.KC_D);
+						TryPress(Configuration.KC_A);
+					}
+					break;
+				}
 				// 1. 記憶好物件預靠近（live 目標已在上方 switch 處理；這裡處理無 live 目標時）
 				var (memGoodDir, memGoodDist) = TrackMemory.GetNearestMemoryGoodObjectAhead(
 					ClientState.TerritoryType, player.Position, player.Rotation, GoodObjectType.Keys);
@@ -1532,6 +1549,28 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	private static bool InRace() => ClientState.TerritoryType is 389 or 390 or 391;
+
+	private static void StartRoute(ushort territory) {
+		_route.Reset(null);
+		_routeEpochMs = Environment.TickCount64;
+		if (!Configuration.TrackRoutes) return;
+		if (_routeTracks == null) {
+			try {
+				using var s = typeof(Plugin).Assembly.GetManifestResourceStream("ChocoboRoutes.bin") ?? throw new System.IO.FileNotFoundException("ChocoboRoutes.bin");
+				_routeTracks = RaceRoutes.Parse(s);
+			} catch (Exception e) {
+				_routeTracks = [];
+				Log.Warning(e, "[Route] 內建路線讀取失敗，轉向照舊用賽道記憶");
+			}
+		}
+		foreach (var t in _routeTracks) {
+			if (t.Territory != territory) continue;
+			_route.Reset(t);
+			Log.Info($"[Route] 沿內建路線跑：區域 {territory}、{t.Lanes.Length} 條車道");
+			return;
+		}
+		Log.Info($"[Route] 區域 {territory} 沒有內建路線，轉向照舊用賽道記憶");
+	}
 
 	private static void SaveJumpCalibration() {
 		if (!_jumpCalibrationDirty) return;
@@ -1592,6 +1631,7 @@ public sealed class Plugin : IDalamudPlugin {
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
 			_mgpOnRaceEnter = GoldSaucerCoin();
 			_resultDump = null;
+			StartRoute(u);
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
 				if (DelayTicket.IsCurrent(ticket) && SessionActive && !StopLatched && InRace()) isRunning = true;
@@ -1634,6 +1674,10 @@ public sealed class Plugin : IDalamudPlugin {
 				_expOnRaceEnter = 0;
 				_expMaxOnRaceEnter = 0;
 				expKnown = true;
+			}
+			if (_route.Track != null) {
+				Log.Info($"[Route] 本場沿內建路線：換線 {_route.LaneChanges} 次、跟丟重找 {_route.Reacquires} 次、平均離目標車道 {(_route.ErrSamples > 0 ? $"{_route.ErrSum / _route.ErrSamples:F1}" : "?")} 米");
+				_route.Reset(null);
 			}
 			if (_mgpOnRaceEnter >= 0 || _resultDump != null) {
 				var mgp = GoldSaucerCoin();
