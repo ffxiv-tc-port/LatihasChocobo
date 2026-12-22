@@ -120,6 +120,8 @@ public sealed class Plugin : IDalamudPlugin {
 	internal static float CurrentSpeed;
 	// 這場比賽已經確保過一次前景（或本來就在前景）；離開比賽時清掉。只在主執行緒讀寫。
 	private static bool _raceForegroundClaimed;
+	// 本場開跑（isRunning 且在賽道）的第一幀；0＝還沒開跑。給直送「遊戲有沒有在呼叫 HandleInput」的判定用。
+	private static long _raceRunningSinceMs;
 	private static bool _foregroundYieldLogged;
 	// YesAlready.PauseBother：Func<string, int, bool>（功能類別名、毫秒）；回 false＝找不到該功能或它本來就沒啟用。
 	private const string YesAlreadyPauseBotherIpc = "YesAlready.PauseBother";
@@ -830,6 +832,19 @@ public sealed class Plugin : IDalamudPlugin {
 		Log.Information($"[Hotbar] 直接觸發熱鍵列不可用，改用送鍵：{reason}");
 	}
 
+	// 虛擬鍵送不出去就這場改回送鍵（送鍵要前景）：本場呼叫過 HandleInput 後中斷 2 秒，或開跑 30 秒都沒呼叫過。
+	// 終點後遊戲本來就不再呼叫，進度 ≥99 不判。
+	private static void CheckDirectDriveStall() {
+		if (!RaceDirectDrive.Active || RaceProgressPct >= 99 || RaceDirectDrive.CalledWithin(2000)) return;
+		if (!RaceDirectDrive.CalledSince(_raceRunningSinceMs) && Environment.TickCount64 - _raceRunningSinceMs < 30_000) return;
+		RaceDirectDrive.Stalled = true;
+		RaceDirectDrive.ClearKeys();
+		Log.Information("[DirectDrive] 比賽中遊戲沒有呼叫賽鳥輸入處理函式，這場加速／轉向改用送鍵（送鍵需要遊戲視窗在前景）");
+		if (_directDriveNoticeShown) return;
+		_directDriveNoticeShown = true;
+		ChatGui.Print("[LatihasChocobo] 加速／轉向直接送指令這場沒有作用，改用送鍵；送鍵需要遊戲視窗在前景。");
+	}
+
 	// 設定開著但直送沒就緒：每次「開始」後在比賽中說一次。
 	private static void DirectDriveNotice() {
 		if (_directDriveNoticeShown) return;
@@ -920,6 +935,7 @@ public sealed class Plugin : IDalamudPlugin {
 		_paceSprinting = false;
 		_paceState = -1;
 		_superSprintFromProgress = -1;
+		RaceDirectDrive.Stalled = false;
 	}
 
 	/// <summary>
@@ -1231,9 +1247,12 @@ public sealed class Plugin : IDalamudPlugin {
 			ReleaseHeldKeys();
 			_raceForegroundClaimed = false;
 			_foregroundYieldLogged = false;
+			_raceRunningSinceMs = 0;
 			ResetResultClaim();
 			return;
 		}
+		if (_raceRunningSinceMs == 0) _raceRunningSinceMs = Environment.TickCount64;
+		CheckDirectDriveStall();
 		// 直送移動時不搶前景：前景讓位只管送鍵路徑。
 		var moveDirect = RaceDirectDrive.Active;
 		var canSendKeys = moveDirect ? mwh == IntPtr.Zero || GetForegroundWindow() == mwh : TickForeground();

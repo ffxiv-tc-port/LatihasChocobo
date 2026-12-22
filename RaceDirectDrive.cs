@@ -2,6 +2,8 @@
 // 取自 Saucy（Puni.sh，BSD 3-Clause），HandleInput 呼叫點特徵碼取自 FFXIVClientStructs（MIT）；
 // 來源版本與授權全文見 THIRD-PARTY-NOTICES.md。
 using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using Dalamud.Hooking;
 using Dalamud.Game;
 using Dalamud.Plugin.Services;
@@ -40,31 +42,52 @@ internal static unsafe class RaceDirectDrive {
 	private static bool _modeOk;
 	private static int _sentThisRace;
 
-	internal static bool Active => State == InitState.Ready && Plugin.Configuration.DirectMovement;
+	// 掛上了但比賽中遊戲一直沒呼叫 HandleInput＝這場改回送鍵（Plugin 判定、每場重設）。
+	internal static bool Stalled;
+
+	internal static bool Active => State == InitState.Ready && Plugin.Configuration.DirectMovement && !Stalled;
+
+	internal static bool CalledWithin(long ms) => Environment.TickCount64 - _lastCall <= ms;
+
+	internal static bool CalledSince(long tickMs) => _lastCall >= tickMs;
 
 	/// <summary>只試一次。找不到／對不上＝停用並記原因，插件照常（移動照舊送鍵）。</summary>
 	internal static void Init(ISigScanner scanner, IGameInteropProvider interop) {
 		if (State != InitState.NotTried) return;
+		// 從建構子呼叫：受管理例外不可讓插件載入失敗（掛上之後沒有會擲的步驟）。
+		try {
+			InitCore(scanner, interop);
+		} catch (Exception e) {
+			if (State == InitState.NotTried) Fail(InitState.LayoutMismatch, $"初始化失敗：{e.Message}");
+		}
+	}
+
+	private static void InitCore(ISigScanner scanner, IGameInteropProvider interop) {
 		if (!scanner.TryScanText(HandleInputCallSig, out var fn) || fn == 0) {
 			Fail(InitState.NotFound, "找不到遊戲的賽鳥輸入處理函式");
 			return;
 		}
-		var textEnd = scanner.TextSectionBase + scanner.TextSectionSize;
-		if (fn < scanner.TextSectionBase || fn >= textEnd) {
+		// Dalamud 的掃描器搜的是模組副本：TextSectionBase 指在副本裡，TryScanText 回的卻是實際位址。
+		// 範圍檢查用實際模組基址；解析讀副本（磁碟上的原始位元組，別的插件掛了 hook 也不影響）。
+		var textBase = scanner.Module.BaseAddress + (nint)scanner.TextSectionOffset;
+		var textEnd = textBase + scanner.TextSectionSize;
+		if (fn < textBase || fn >= textEnd) {
 			Fail(InitState.NotFound, "賽鳥輸入處理函式不在程式碼區段");
 			return;
 		}
 		var len = (int)Math.Min(0x400, textEnd - fn);
-		var layout = HandleInputLayout.Parse(new ReadOnlySpan<byte>((void*)fn, len), fn);
+		var readAt = scanner.IsCopy ? scanner.TextSectionBase + (fn - textBase) : fn;
+		var layout = HandleInputLayout.Parse(new ReadOnlySpan<byte>((void*)readAt, len), fn);
 		if (layout.Error != null) {
 			Fail(InitState.LayoutMismatch, layout.Error);
 			return;
 		}
-		if (layout.ModeOffset != (int)(nint)(&((Character*)0)->Mode)) {
+		// 不可寫 &((Character*)0)->Mode：JIT 對空指標取欄位位址會插入空值檢查＝擲 NullReferenceException。
+		if (layout.ModeOffset != ModeFieldOffset()) {
 			Fail(InitState.LayoutMismatch, $"角色模式位移 0x{layout.ModeOffset:X} 與 ClientStructs 不同");
 			return;
 		}
-		if (layout.SendEventCommand < scanner.TextSectionBase || layout.SendEventCommand >= textEnd) {
+		if (layout.SendEventCommand < textBase || layout.SendEventCommand >= textEnd) {
 			Fail(InitState.LayoutMismatch, "送指令函式不在程式碼區段");
 			return;
 		}
@@ -82,6 +105,9 @@ internal static unsafe class RaceDirectDrive {
 		State = InitState.Ready;
 		Plugin.Log.Information($"[DirectDrive] 加速／轉向直送已就緒（旗標位移 0x{_flagBase:X}）");
 	}
+
+	private static int ModeFieldOffset() =>
+		typeof(Character).GetField(nameof(Character.Mode))?.GetCustomAttribute<FieldOffsetAttribute>()?.Value ?? -1;
 
 	private static void Fail(InitState state, string why) {
 		State = state;
