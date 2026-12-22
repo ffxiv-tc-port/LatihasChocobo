@@ -1,0 +1,201 @@
+using System;
+
+namespace LatihasChocobo;
+
+// 本檔假設與契約：
+// - 純函式，不碰 Dalamud／遊戲；離線探針直接編進這個檔驗規則表。
+// - 道具／能力編號＝台服 ChocoboRaceItem／ChocoboRaceAbility 的 row id；圖示對照由探針對 exd-tc 7.30 校準。
+// - 能力每場只能用一次（陸行鳥乙太藥說明「將一個已使用的能力恢復」），所以規則是「等到值得才用」。
+// - 回傳的 Reason 一律是字串常值，每幀呼叫不配置。
+
+[Flags]
+internal enum RaceStatus : ushort {
+	None = 0,
+	Heavy = 1 << 0,       // 加重
+	Tireless = 1 << 1,    // 體力消耗無效
+	Frenzied = 1 << 2,    // 失控
+	Lamed = 1 << 3,       // 動搖
+	Silenced = 1 << 4,    // 能力封印
+	ItemSealed = 1 << 5,  // 道具封印
+	SuperSprint = 1 << 6, // 超級衝刺
+}
+
+internal struct RaceSituation {
+	public float Hp, Progress;
+	public bool SpeedHigh;
+	public RaceStatus Status;
+	public bool StatusKnown;
+	public int RivalsNear;
+	public bool RivalAhead, RivalAheadClose, RivalBehindNear, CofferAhead;
+	public bool HoldingItem;
+	public float ItemHeldSeconds;
+	// 持有的道具這一幀還沒到時機（由 DecideItem 算出後填入，給「道具變換」用）。
+	public bool ItemWaiting;
+	public bool AnyAbilitySpent;
+
+	public readonly bool Has(RaceStatus s) => (Status & s) != 0;
+}
+
+internal readonly record struct TacticDecision(bool Use, string Reason, bool Fallback = false) {
+	public static readonly TacticDecision Wait = new(false, "");
+	// 判斷不了（例如讀不到狀態）：呼叫端退回舊做法。
+	public static readonly TacticDecision Unknown = new(false, "", true);
+}
+
+internal static class RaceTactics {
+	public const int NoItemIcon = 70101;
+	public const float NearRange = 10f, AheadRange = 60f, AheadCloseRange = 8f, AheadCloseLateral = 2.5f;
+	public const float BehindRange = 20f, CofferRange = 30f, CofferLateral = 8f;
+	public const float MaxHoldSeconds = 30f, DumpProgress = 95f, ParadigmHoldSeconds = 5f;
+
+	public static readonly int[] ItemIcons = [70101, 70102, 70104, 70105, 70108, 70107, 70109, 70103, 70106, 70110, 70111, 70112];
+
+	/// <summary>道具格圖示 → 道具 id：0＝沒有道具，-1＝不是賽鳥道具圖示。</summary>
+	public static int ItemFromIcon(int icon) {
+		for (var i = 0; i < ItemIcons.Length; i++)
+			if (ItemIcons[i] == icon) return i;
+		return -1;
+	}
+
+	/// <summary>能力格圖示 → 能力 id（Icon＝70000＋id）；0＝不是賽鳥能力圖示。</summary>
+	public static int AbilityFromIcon(int icon) => icon is >= 70001 and <= 70067 ? icon - 70000 : 0;
+
+	/// <summary>能力 id → ChocoboRaceAbilityType；0＝未知。</summary>
+	public static int AbilityType(int id) => id switch {
+		>= 1 and <= 27 => (id - 1) / 3 + 1,
+		>= 28 and <= 30 => 10,
+		>= 31 and <= 35 => 11,
+		>= 36 and <= 40 => 12,
+		>= 41 and <= 43 => 13,
+		>= 44 and <= 46 => 14,
+		47 => 15,
+		>= 48 and <= 50 => 16,
+		51 => 17,
+		>= 52 and <= 54 => 18,
+		>= 55 and <= 57 => 19,
+		58 => 20,
+		>= 59 and <= 61 => 21,
+		>= 62 and <= 64 => 22,
+		>= 65 and <= 67 => 23,
+		_ => 0,
+	};
+
+	public static bool IsActiveAbility(int id) => AbilityType(id) is >= 1 and <= 9 or >= 16 and <= 20;
+
+	public static RaceStatus FromStatusId(uint statusId) => statusId switch {
+		630 => RaceStatus.Heavy,
+		631 => RaceStatus.Tireless,
+		632 => RaceStatus.Frenzied,
+		633 => RaceStatus.Lamed,
+		634 => RaceStatus.Silenced,
+		635 => RaceStatus.ItemSealed,
+		1058 => RaceStatus.SuperSprint,
+		_ => RaceStatus.None,
+	};
+
+	/// <summary>材質路徑（例 <c>ui/icon/070000/070101_hr1.tex</c>）最後一段開頭的 6 位數字；讀不出回 -1。</summary>
+	public static int ParseIconId(ReadOnlySpan<byte> path) {
+		var slash = path.LastIndexOf((byte)'/');
+		var name = slash >= 0 ? path[(slash + 1)..] : path;
+		if (name.Length < 6) return -1;
+		var v = 0;
+		for (var i = 0; i < 6; i++) {
+			var c = name[i];
+			if (c is < (byte)'0' or > (byte)'9') return -1;
+			v = v * 10 + (c - '0');
+		}
+		return name.Length == 6 || name[6] is (byte)'.' or (byte)'_' ? v : -1;
+	}
+
+	public static TacticDecision DecideItem(int itemId, in RaceSituation s) {
+		if (itemId <= 0 || s.Has(RaceStatus.ItemSealed)) return TacticDecision.Wait;
+		var ready = ItemReady(itemId, s, out var reason);
+		if (ready) return new(true, reason);
+		if (s.Progress >= DumpProgress) return new(true, "終點前用掉");
+		if (s.CofferAhead) return new(true, "前方有道具箱：持有道具時撿到的道具會被吞掉");
+		if (s.ItemHeldSeconds >= MaxHoldSeconds) return new(true, "持有過久");
+		return TacticDecision.Wait;
+	}
+
+	private static bool ItemReady(int itemId, in RaceSituation s, out string reason) {
+		switch (itemId) {
+			case 1:
+				reason = "體力低或終盤，且補量不溢出";
+				return s.Hp <= 90 && (s.Hp <= 70 || s.Progress >= 80);
+			case 2:
+				reason = "體力低、終盤或超級衝刺中";
+				return !s.Has(RaceStatus.Tireless) && (s.Hp <= 60 || s.Progress >= 75 || s.Has(RaceStatus.SuperSprint));
+			case 3:
+				reason = "可加速且正前方沒有被擋";
+				return !s.Has(RaceStatus.SuperSprint | RaceStatus.Lamed | RaceStatus.Heavy) && !s.RivalAheadClose;
+			case 4:
+				reason = "已有能力用掉";
+				return s.AnyAbilitySpent;
+			case 5:
+			case 6:
+			case 9:
+				reason = "前方有對手";
+				return s.RivalAhead;
+			case 7:
+				reason = "附近或後方有對手";
+				return s.RivalsNear >= 1 || s.RivalBehindNear;
+			case 8:
+				reason = "受弱化或終盤衝刺";
+				return s.Has(RaceStatus.Heavy | RaceStatus.Frenzied | RaceStatus.Lamed) || s.Progress >= 75;
+			case 10:
+				reason = "體力低且前方有對手";
+				return s.Hp <= 50 && s.RivalAhead;
+			case 11:
+				reason = "後方有對手";
+				return s.RivalBehindNear;
+			default:
+				reason = "";
+				return true;
+		}
+	}
+
+	public static TacticDecision DecideAbility(int abilityId, in RaceSituation s) {
+		if (!IsActiveAbility(abilityId) || s.Has(RaceStatus.Silenced) || s.Progress <= 5) return TacticDecision.Wait;
+		switch (AbilityType(abilityId)) {
+			case 1: // 衝刺
+				return s.Progress >= 10 && !s.Has(RaceStatus.Lamed | RaceStatus.Frenzied | RaceStatus.SuperSprint | RaceStatus.Tireless)
+				       && (s.Hp <= 50 || s.Progress >= 60)
+					? new(true, "體力偏低或後半段，衝刺不耗體力") : TacticDecision.Wait;
+			case 2: { // 療傷 6／9／12%
+				var amount = (abilityId - 3) * 3f + 3f;
+				return s.Hp <= 100 - amount && (s.Hp <= 40 || s.Progress >= 85)
+					? new(true, "體力低或終盤，且補量不溢出") : TacticDecision.Wait;
+			}
+			case 3: // 復原
+				if (!s.StatusKnown) return TacticDecision.Unknown;
+				return s.Has(RaceStatus.Heavy | RaceStatus.Frenzied | RaceStatus.Lamed | RaceStatus.ItemSealed)
+					? new(true, "身上有弱化") : TacticDecision.Wait;
+			case 4: // 活力：只有解除加重時才回體力
+				if (!s.StatusKnown) return TacticDecision.Unknown;
+				return s.Has(RaceStatus.Heavy) ? new(true, "加重中") : TacticDecision.Wait;
+			case 5: // 鎮靜：只有解除失控時才回體力
+				if (!s.StatusKnown) return TacticDecision.Unknown;
+				return s.Has(RaceStatus.Frenzied) ? new(true, "失控中") : TacticDecision.Wait;
+			case 6: // 反射：對手要先撿到道具才有東西可反射
+				return s.Progress >= 35 ? new(true, "已過前段道具箱") : TacticDecision.Wait;
+			case 7: // 偷取
+				return !s.HoldingItem && s.RivalAhead ? new(true, "手上沒道具且前方有對手") : TacticDecision.Wait;
+			case 8: // 沉默結界
+			case 9: // 震盪結界
+			case 16: // 吸收結界
+				if (s.RivalsNear >= 1) return new(true, "附近有對手");
+				return s.Progress >= 90 ? new(true, "終盤用掉") : TacticDecision.Wait;
+			case 17: // 道具變換
+				return s.HoldingItem && s.ItemWaiting && s.ItemHeldSeconds >= ParadigmHoldSeconds
+					? new(true, "手上道具一直等不到時機") : TacticDecision.Wait;
+			case 18: // 模仿
+				return s.RivalAhead ? new(true, "前方有對手") : TacticDecision.Wait;
+			case 19: // 鳥羽結界
+				return s.RivalsNear >= 1 ? new(true, "附近有對手") : TacticDecision.Wait;
+			case 20: // 超級衝刺：直到體力歸零，留給終盤
+				return s.Progress >= 80 ? new(true, "終盤") : TacticDecision.Wait;
+			default:
+				return TacticDecision.Wait;
+		}
+	}
+}

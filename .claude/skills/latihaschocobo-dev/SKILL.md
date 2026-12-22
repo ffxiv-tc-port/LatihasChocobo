@@ -62,6 +62,7 @@ Dalamud 插件，自動化 FFXIV 陸行鳥競賽（衝刺、閃避、拾取、�
 6. 讀取 `_RaceChocoboParameter` addon：超速圖示材質路徑含 `180043` 判斷 `speedHigh`；體力 `HpPercent` 來自 Counter 節點文字。
 7. 讀取 `_ToDoList` addon 的「進度：」文字算 `RacePercent`（UI 給的是「剩餘」，插件內部轉成「已完成」= `100 - 剩餘`）。
 8. 技能2（KC_2）判斷：優先用 `TrackMemory.GetTrackProgress` 算出的真實路程百分比，賽道總長 `< 200u`（資料不足）才退回 UI 的 `RacePercent`。體力 >70% 或進度 >75%，且進度 >5%，冷卻 20 秒（200_000_000 ticks）。
+   - **看時機使用（`SmartItemSkill`，預設開）**：`ReadRaceSlots()` 每幀依按鍵提示字（KC_1／KC_2／KC_3）找技能列格位、從圖示檔名認出道具／能力 id（`RaceTactics.ItemFromIcon`／`AbilityFromIcon`），`TickTactics()` 組 `RaceSituation`（體力、進度、身上賽鳥狀態、附近／前後對手、前方道具箱、道具持有秒數），交給純函式 `RaceTactics.DecideItem`／`DecideAbility`。能力可不可用問 `ActionManager.GetActionStatus(ChocoboRaceAbility, id)`，本場到 30% 都沒回過 0 就改用「按過沒」。認不出的格位退回第 4、8 步的舊做法；關掉設定＝完全不走新碼。每次使用寫一行 `[Tactics]` Information。規則表離線探針 `~/.claude/tools/dotnet/latihaschocobo_tactics_probe/`（對台服 EXD 校準圖示與類型）。
 9. 決定是否要按 W（`notSpeedHigh` 邏輯）：低體力/長路程時關閉超速（`DisableSpeedUpWhenLowHP`），高體力大幅領先剩餘路程時強制超速（`EnableSpeedUpWhenHighHP`，體力比進度高 ≥5%），否則依機率權重 `SpeedHighW` 隨機超速。
 10. 統一放開所有超時未續按的鍵（`PressTime` 逐一檢查，超過 `PRESS_TIME` 就送 `WM_KEYUP`），W 鍵在該按的時候跳過放開。
 11. 計算 `CurrentSpeed`（u/s，用連續兩幀玩家位置差 / 時間差，`dt > 0.01f` 才更新避免除以極小值誤差）。

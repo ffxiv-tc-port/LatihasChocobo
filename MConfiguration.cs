@@ -16,7 +16,9 @@ public class MConfiguration : IPluginConfiguration {
 	public int RaceStartWait = -1;
 	// 改成每次手動「開始」的一次性提示是否已顯示過（舊設定沒有這欄＝false）。
 	public bool ManualStartNoticeShown;
-	public int KC_A = 65, KC_D = 68, KC_W = 87, KC_SPACE = 32, KC_1 = 49, KC_2 = 50;
+	public int KC_A = 65, KC_D = 68, KC_W = 87, KC_SPACE = 32, KC_1 = 49, KC_2 = 50, KC_3 = 51;
+	// 道具／能力依種類與局面挑時機；關掉＝舊做法（道具每 10 秒、技能 2 每 20 秒）。
+	public bool SmartItemSkill = true;
 	public float SpeedHighW = 5f;
 	public int Version { get; set; }
 	public void Save() => Plugin.PluginInterface.SavePluginConfig(this);

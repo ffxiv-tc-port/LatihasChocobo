@@ -331,10 +331,14 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				if (ImGui.Checkbox("低體力/路長禁用超速加速", ref Configuration.DisableSpeedUpWhenLowHP)) Configuration.Save();
 				if (ImGui.Checkbox("高體力/路長強制超速加速(後25%)", ref Configuration.EnableSpeedUpWhenHighHP)) Configuration.Save();
 				if (ImGui.Checkbox("自動使用道具", ref Configuration.AutoUseItem)) Configuration.Save();
+				if (ImGui.Checkbox("道具／技能看時機使用", ref Configuration.SmartItemSkill)) Configuration.Save();
+				TcUi.InfoMarker("依道具與能力的種類和當下局面才使用：回體力的等體力低（且不溢補）、攻擊前方的等前方有對手、解除弱化的等身上有弱化、超級衝刺留到終盤；前方快撿到道具箱、持有超過 30 秒或接近終點時直接用掉。認不出種類時照舊做法。關掉＝舊做法（道具拿到就用、技能 2 每 20 秒）。技能 3 只在這個模式下使用（按鍵在「按鍵」頁）。");
 				if (ImGui.Checkbox("滿級模式", ref Configuration.MaxLevelMode)) Configuration.Save();
 				ImGui.Separator();
 				ImGui.Text($"可使用物品：{(canUseItem ? "是" : "否")}。超速：{(speedHigh ? "是" : "否")}。L:{L}。H:{H}");
 				ImGui.TextDisabled($"道具材質：{CanUseItemDebug}");
+				if (Configuration.SmartItemSkill)
+					ImGui.TextDisabled($"看時機：道具 {(SlotItem < 0 ? "?" : SlotItem.ToString())}　技能 2 {(SlotAbility2 > 0 ? SlotAbility2.ToString() : "?")}　技能 3 {(SlotAbility3 > 0 ? SlotAbility3.ToString() : "?")}");
 				var (tPct, remU, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, ObjectTable.LocalPlayer!.Position);
 				var progressStr = totU > 0
 					? $"路程：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u"
@@ -499,6 +503,11 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				var KC_2 = Configuration.KC_2;
 				if (ImGui.InputInt("KC_2(技能2)", ref KC_2)) {
 					Configuration.KC_2 = KC_2;
+					Configuration.Save();
+				}
+				var KC_3 = Configuration.KC_3;
+				if (ImGui.InputInt("KC_3(技能3)", ref KC_3)) {
+					Configuration.KC_3 = KC_3;
 					Configuration.Save();
 				}
 			});

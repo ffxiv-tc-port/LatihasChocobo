@@ -74,6 +74,16 @@ public sealed class Plugin : IDalamudPlugin {
 	internal static int RacePercent;
 	private static long _lastItemUse;
 	private static long LastPress2;
+	// 看時機使用（SmartItemSkill）：每幀從技能列重認的格位內容；-1／0＝這一幀認不出。
+	internal static int SlotItem = -1, SlotAbility2, SlotAbility3;
+	private static int _heldItemId;
+	private static long _heldItemSince;
+	private static readonly long[] _abilityLastPress = new long[2];
+	private static readonly bool[] _abilityPressed = new bool[2];
+	// 本場 GetActionStatus 有沒有回過「可用」；到 30% 都沒有＝不信它，改用自己記的「按過沒」。
+	private static bool _actionStatusEverReady, _actionStatusDistrust;
+	private static bool _slotLayoutLogged;
+	private static RaceStatus _raceStatusSeen;
 	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
 	private static long _jumpPressTick;
@@ -518,6 +528,203 @@ public sealed class Plugin : IDalamudPlugin {
 		return false;
 	}
 
+	// 技能列按鍵提示是單一字元；推不出字元的鍵回 0（＝那一格認不出，照舊做法）。KC_1 沿用 ItemSlotKeyHint 的 "1" 退路。
+	private static byte KeyHintByte(int vk, byte fallback = 0) =>
+		vk is >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5A ? (byte)vk : fallback;
+
+	private static unsafe byte HintOf(AtkResNode* node) {
+		if (node == null) return 0;
+		var text = node->GetAsAtkTextNode();
+		if (text == null) return 0;
+		var span = text->NodeText.AsSpan();
+		return span.Length == 1 ? span[0] : (byte)0;
+	}
+
+	// 與 CanUseItem 同一條節點鏈，逐層判空；讀不到回 -1。
+	private static unsafe int SlotIconId(AtkComponentBase* slot) {
+		var dragDrop = ComponentOf(FindFirstNodeByType(slot->UldManager, 1002));
+		if (dragDrop == null) return -1;
+		var icon = ComponentOf(FindFirstNodeByType(dragDrop->UldManager, 1001));
+		if (icon == null) return -1;
+		var imageNode = FindFirstNodeByType(icon->UldManager, (int)NodeType.Image);
+		if (imageNode == null) return -1;
+		var image = imageNode->GetAsAtkImageNode();
+		if (image == null) return -1;
+		var texture = TextureOfImageNode(image);
+		if (texture == null || texture->TextureType != TextureType.Resource) return -1;
+		var resource = texture->Resource;
+		if (resource == null || resource->TexFileResourceHandle == null) return -1;
+		return RaceTactics.ParseIconId(resource->TexFileResourceHandle->ResourceHandle.FileName.AsSpan());
+	}
+
+	/// <summary>
+	/// 從技能列認出道具格（KC_1）與兩個能力格（KC_2、KC_3）的內容。🔴 每幀路徑：不配置、逐層判空、不跨幀留指標。
+	/// </summary>
+	private static unsafe void ReadRaceSlots() {
+		SlotItem = -1;
+		SlotAbility2 = SlotAbility3 = 0;
+		try {
+			var bar = (AtkUnitBase*)GameGui.GetAddonByName("_ActionBar", 1).Address;
+			if (bar == null || bar->UldManager.NodeList == null) return;
+			var h1 = KeyHintByte(Configuration.KC_1, (byte)'1');
+			var h2 = KeyHintByte(Configuration.KC_2);
+			var h3 = KeyHintByte(Configuration.KC_3);
+			for (var i = 0; i < bar->UldManager.NodeListCount; i++) {
+				var node = bar->UldManager.NodeList[i];
+				if (node == null || (int)node->Type != 1005) continue;
+				var slot = ComponentOf(node);
+				if (slot == null) continue;
+				var hint = HintOf(FindFirstNodeByType(slot->UldManager, (int)NodeType.Text));
+				if (hint == 0 || hint != h1 && hint != h2 && hint != h3) continue;
+				var icon = SlotIconId(slot);
+				if (icon < 0) continue;
+				if (hint == h1) SlotItem = RaceTactics.ItemFromIcon(icon);
+				else if (hint == h2) SlotAbility2 = RaceTactics.AbilityFromIcon(icon);
+				else SlotAbility3 = RaceTactics.AbilityFromIcon(icon);
+			}
+		} catch (Exception e) {
+			SlotItem = -1;
+			SlotAbility2 = SlotAbility3 = 0;
+			LogThrottled("ReadRaceSlots", e);
+		}
+	}
+
+	// 0＝可用、>0＝不可用（用過、封印等）、-1＝讀不到。CS 的 Instance() 解不出會擲可攔的例外。
+	private static unsafe int AbilityActionStatus(int abilityId) {
+		try {
+			if (ActionManager.MemberFunctionPointers.GetActionStatus == null) return -1;
+			var am = ActionManager.Instance();
+			if (am == null) return -1;
+			return (int)am->GetActionStatus(ActionType.ChocoboRaceAbility, (uint)abilityId);
+		} catch (InvalidOperationException) {
+			return -1;
+		}
+	}
+
+	private static bool AbilityReady(int idx, int abilityId, long now, float progress) {
+		if (abilityId <= 0 || !RaceTactics.IsActiveAbility(abilityId)) return false;
+		if (!_actionStatusDistrust) {
+			var st = AbilityActionStatus(abilityId);
+			if (st == 0) { _actionStatusEverReady = true; return true; }
+			if (st > 0) {
+				if (_actionStatusEverReady || progress < 30) return false;
+				_actionStatusDistrust = true;
+				Log.Info($"[Tactics] 本場到進度 {progress:F0}% 遊戲都沒回報能力可用（狀態碼 {st}），改用「按過沒」判斷，按過的隔 20 秒再試");
+			}
+		}
+		return !_abilityPressed[idx] || now - _abilityLastPress[idx] > 200_000_000L;
+	}
+
+	private static unsafe RaceStatus ReadRaceStatus(IGameObject player, out bool known) {
+		known = false;
+		var addr = player.Address;
+		if (addr == nint.Zero) return RaceStatus.None;
+		var result = RaceStatus.None;
+		foreach (ref readonly var st in ((FFXIVClientStructs.FFXIV.Client.Game.Character.BattleChara*)addr)->StatusManager.Status)
+			result |= RaceTactics.FromStatusId(st.StatusId);
+		known = true;
+		return result;
+	}
+
+	// 3705＝競賽陸行鳥；自己的那隻用擁有者或位置重疊排除。前後以玩家面向判。
+	private static void ScanRaceObjects(IGameObject player, ref RaceSituation s) {
+		var me = player.Position;
+		var self = player.EntityId;
+		var fwd = new Vector2(MathF.Sin(player.Rotation), MathF.Cos(player.Rotation));
+		foreach (var obj in ObjectTable) {
+			var isRival = obj.ObjectKind == ObjectKind.BattleNpc && obj.BaseId == 3705;
+			var isCoffer = obj.ObjectKind == ObjectKind.EventObj && obj.BaseId is 2005024 or 2005025;
+			if (!isRival && !isCoffer) continue;
+			var rel = new Vector2(obj.Position.X - me.X, obj.Position.Z - me.Z);
+			var dist = rel.Length();
+			var ahead = Vector2.Dot(fwd, rel);
+			var lateral = MathF.Abs(fwd.X * rel.Y - fwd.Y * rel.X);
+			if (isCoffer) {
+				if (ahead > 0 && dist <= RaceTactics.CofferRange && lateral <= RaceTactics.CofferLateral) s.CofferAhead = true;
+				continue;
+			}
+			if (dist < 0.5f || self != 0 && obj.OwnerId == self) continue;
+			if (dist <= RaceTactics.NearRange) s.RivalsNear++;
+			if (ahead > 0 && dist <= RaceTactics.AheadRange) s.RivalAhead = true;
+			if (ahead > 0 && ahead <= RaceTactics.AheadCloseRange && lateral <= RaceTactics.AheadCloseLateral) s.RivalAheadClose = true;
+			if (ahead < 0 && dist <= RaceTactics.BehindRange) s.RivalBehindNear = true;
+		}
+	}
+
+	/// <summary>
+	/// 看時機使用道具與能力。回傳值＝技能 2 是否照舊做法按（只有 2 號格認不出時才用得到）。
+	/// </summary>
+	private static bool TickTactics(IGameObject player, float progress, long now, bool smartItem, bool legacySkill2) {
+		var s = new RaceSituation { Hp = HpPercent, Progress = progress, SpeedHigh = speedHigh };
+		s.Status = ReadRaceStatus(player, out s.StatusKnown);
+		_raceStatusSeen |= s.Status;
+		ScanRaceObjects(player, ref s);
+		if (SlotItem != _heldItemId) {
+			_heldItemId = SlotItem;
+			_heldItemSince = now;
+		}
+		s.HoldingItem = SlotItem > 0;
+		s.ItemHeldSeconds = s.HoldingItem ? (now - _heldItemSince) / 10_000_000f : 0f;
+		var ready2 = AbilityReady(0, SlotAbility2, now, progress);
+		var ready3 = AbilityReady(1, SlotAbility3, now, progress);
+		s.AnyAbilitySpent = _abilityPressed[0] && SlotAbility2 > 0 && !ready2 || _abilityPressed[1] && SlotAbility3 > 0 && !ready3;
+		if (!_slotLayoutLogged && progress >= 10) {
+			_slotLayoutLogged = true;
+			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{AbilityLabel(SlotAbility3)}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）");
+		}
+
+		var item = smartItem ? RaceTactics.DecideItem(SlotItem, s) : TacticDecision.Wait;
+		s.ItemWaiting = s.HoldingItem && !item.Use;
+		if (item.Use && Configuration.AutoUseItem && now - _lastItemUse > 20_000_000L) {
+			_lastItemUse = now;
+			PressTime[Configuration.KC_1] = now;
+			KeyDown(Configuration.KC_1);
+			LogTactic("道具", ItemName(SlotItem), s, item.Reason);
+		}
+		if (SlotAbility2 <= 0) return legacySkill2;
+		TickAbilitySlot(0, SlotAbility2, Configuration.KC_2, ready2, s, now, legacySkill2);
+		TickAbilitySlot(1, SlotAbility3, Configuration.KC_3, ready3, s, now, false);
+		return false;
+	}
+
+	private static void TickAbilitySlot(int idx, int abilityId, int key, bool ready, in RaceSituation s, long now, bool legacyCond) {
+		if (abilityId <= 0 || !ready) return;
+		var d = RaceTactics.DecideAbility(abilityId, s);
+		// 判斷不了（讀不到身上狀態）：2 號格照舊做法的條件，3 號格舊做法本來不按、維持不按。
+		if (d.Fallback) d = legacyCond ? new TacticDecision(true, "讀不到身上狀態，照舊做法") : TacticDecision.Wait;
+		if (!d.Use || now - _abilityLastPress[idx] < 20_000_000L) return;
+		_abilityLastPress[idx] = now;
+		_abilityPressed[idx] = true;
+		if (idx == 0) LastPress2 = now;
+		PressTime[key] = now;
+		KeyDown(key);
+		LogTactic(idx == 0 ? "技能 2" : "技能 3", AbilityLabel(abilityId), s, d.Reason);
+	}
+
+	private static void LogTactic(string slot, string name, in RaceSituation s, string reason) =>
+		Log.Info($"[Tactics] 使用{slot}「{name}」：體力 {s.Hp:F0}%、進度 {s.Progress:F0}%、加速狀態 {(s.SpeedHigh ? "是" : "否")}、身上 {(s.StatusKnown ? s.Status.ToString() : "讀不到")}、附近對手 {s.RivalsNear}、前方{(s.RivalAhead ? "有" : "無")}對手、後方{(s.RivalBehindNear ? "有" : "無")}對手、前方道具箱 {(s.CofferAhead ? "有" : "無")}、道具已持有 {s.ItemHeldSeconds:F0} 秒；理由：{reason}");
+
+	private static string ItemName(int id) {
+		var name = DataManager.GetExcelSheet<Lumina.Excel.Sheets.ChocoboRaceItem>().GetRowOrDefault((uint)id)?.Name.ExtractText();
+		return string.IsNullOrEmpty(name) ? $"#{id}" : name;
+	}
+
+	private static string AbilityLabel(int id) {
+		if (id <= 0) return "認不出";
+		var name = DataManager.GetExcelSheet<Lumina.Excel.Sheets.ChocoboRaceAbility>().GetRowOrDefault((uint)id)?.Name.ExtractText();
+		return $"{(string.IsNullOrEmpty(name) ? $"#{id}" : name)}（{(RaceTactics.IsActiveAbility(id) ? "主動" : "被動")}）";
+	}
+
+	private static void ResetTactics() {
+		_heldItemId = 0;
+		_heldItemSince = 0;
+		Array.Clear(_abilityLastPress);
+		Array.Clear(_abilityPressed);
+		_actionStatusEverReady = _actionStatusDistrust = false;
+		_slotLayoutLogged = false;
+		_raceStatusSeen = RaceStatus.None;
+	}
+
 	/// <summary>
 	/// 點擊按鈕元件（複用按鈕自身既有的事件）。任何一層取不到就當「這次按不動」直接返回。
 	/// <para>🔴 <c>AtkComponentBase</c> 有<b>兩個</b>指標欄位：<c>+0xA0</c> 的 <c>AtkResNode</c> 與
@@ -831,7 +1038,11 @@ public sealed class Plugin : IDalamudPlugin {
 		TickResultClaim();
 		// Item — check first for fastest response
 		canUseItem = CanUseItem();
-		if (canSendKeys && Configuration.AutoUseItem && canUseItem && NowTicks() - _lastItemUse > 100_000_000L) {
+		var smart = Configuration.SmartItemSkill;
+		if (smart) ReadRaceSlots();
+		// 看時機模式只接手認得出來的道具格；認不出就照舊做法。
+		var smartItem = smart && SlotItem >= 0;
+		if (!smartItem && canSendKeys && Configuration.AutoUseItem && canUseItem && NowTicks() - _lastItemUse > 100_000_000L) {
 			_lastItemUse = NowTicks();
 			// 用 PressTime 機制持按 PRESS_TIME ms 後才放開，避免 0ms 按鍵被遊戲忽略
 			PressTime[Configuration.KC_1] = _lastItemUse;
@@ -881,6 +1092,7 @@ public sealed class Plugin : IDalamudPlugin {
 		var (tPct, _, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, player.Position);
 		var progressPct = totU > 200f ? tPct : RacePercent;
 		var useSkill2 = skill2Cooldown && (HpPercent > 70 || progressPct > 75) && progressPct > 5;
+		if (smart) useSkill2 = TickTactics(player, progressPct, nowTicks, smartItem, useSkill2);
 		if (useSkill2) {
 			LastPress2 = nowTicks;
 			// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
@@ -1032,6 +1244,7 @@ public sealed class Plugin : IDalamudPlugin {
 			_raceStartTerritory = u;
 			if (Configuration.BoundaryMode) TrackMemory.StartBoundaryRace();
 			else TrackMemory.StartRace();
+			ResetTactics();
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
@@ -1058,6 +1271,9 @@ public sealed class Plugin : IDalamudPlugin {
 				} else {
 					TrackMemory.EndRace(_raceStartTerritory);
 				}
+				if (Configuration.SmartItemSkill && _slotLayoutLogged)
+					Log.Info($"[Tactics] 本場身上出現過的賽鳥狀態：{_raceStatusSeen}；遊戲能力狀態{(_actionStatusDistrust ? "不可信，改用按過沒" : _actionStatusEverReady ? "正常" : "沒回報過可用")}");
+				ResetTactics();
 				_raceStartTerritory = 0;
 			}
 			SaveJumpCalibration();
