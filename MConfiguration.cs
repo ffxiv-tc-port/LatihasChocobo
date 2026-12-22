@@ -21,6 +21,8 @@ public class MConfiguration : IPluginConfiguration {
 	public bool SmartItemSkill = true;
 	// 道具／技能直接觸發寵物熱鍵列那一格（不送鍵、不需前景）；找不到函式或格子時退回送鍵。關掉＝一律送鍵。
 	public bool DirectHotbar = true;
+	// 加速／轉向／跳躍改由遊戲的賽鳥輸入處理函式直接送指令（不送鍵、不需前景）；找不到函式＝退回送鍵。預設關。
+	public bool DirectMovement;
 	// 配速看體力＋進度（Saucy 做法）；開著時不使用 SpeedHighW、DisableSpeedUpWhenLowHP、EnableSpeedUpWhenHighHP。關掉＝舊做法。
 	public bool SmartPacing = true;
 	public float SpeedHighW = 5f;

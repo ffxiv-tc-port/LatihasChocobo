@@ -29,6 +29,8 @@
     <None Update="Resources\icon.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- BSD-3-Clause clause 2: binary redistributions (the packaged zip) must carry the notice. -->
+    <Content Include="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <Target Name="PersistBuildNumber" AfterTargets="Build">

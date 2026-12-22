@@ -16,6 +16,8 @@ internal static class HeldKeys {
 
 	internal static void MarkUp(int code) => _down.Remove(code);
 
+	internal static bool IsDown(int code) => _down.Contains(code);
+
 	/// <summary>對每個還按著的鍵呼叫一次 <paramref name="sendUp"/> 並清空；沒有按著的鍵時不呼叫。</summary>
 	internal static void ReleaseAll(Action<int> sendUp) {
 		if (_down.Count == 0) return;

@@ -14,6 +14,7 @@ using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
 using Dalamud.Plugin;
 using System.Runtime.InteropServices;
+using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
@@ -21,6 +22,8 @@ using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using static LatihasChocobo.Constant;
 using HotbarSlotType = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlotType;
+using CSCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
+using CharacterModes = FFXIVClientStructs.FFXIV.Client.Game.Character.CharacterModes;
 
 namespace LatihasChocobo;
 
@@ -96,7 +99,7 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool _actionStatusEverReady, _actionStatusDistrust;
 	private static bool _slotLayoutLogged;
 	// 直接觸發熱鍵列退回送鍵的提示：每次「開始」後最多一次。
-	private static bool _hotbarNoticeShown;
+	private static bool _hotbarNoticeShown, _directDriveNoticeShown;
 	private static RaceStatus _raceStatusSeen;
 	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
@@ -159,6 +162,7 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 		// 重載時人在賽道上只接著記賽道資料，不自動開跑（要按「開始」）。
 		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); }
+		EnsureDirectDrive();
 		_stopAllProvider = PluginInterface.GetIpcProvider<string, object>(StopAllIpcName);
 		_stopAllProvider.RegisterAction(RequestStopAll);
 	}
@@ -204,7 +208,7 @@ public sealed class Plugin : IDalamudPlugin {
 		ClearStopLatch(why);
 		if (SessionActive) return;
 		SessionActive = true;
-		_hotbarNoticeShown = false;
+		_hotbarNoticeShown = _directDriveNoticeShown = false;
 		Log.Info($"[Session] 本次執行開始（{why}）");
 	}
 
@@ -244,6 +248,8 @@ public sealed class Plugin : IDalamudPlugin {
 	[PluginService] private static IAddonLifecycle AddonLifecycle { get; set; } = null!;
 	[PluginService] internal static IDataManager DataManager { get; private set; } = null!;
 [PluginService] private static IChatGui ChatGui { get; set; } = null!;
+	[PluginService] private static ISigScanner SigScanner { get; set; } = null!;
+	[PluginService] private static IGameInteropProvider GameInterop { get; set; } = null!;
 
 	private static byte _lastRank;
 
@@ -259,6 +265,7 @@ public sealed class Plugin : IDalamudPlugin {
 		ClientState.TerritoryChanged -= TerritoryChanged;
 		ClientState.Logout -= OnLogout;
 		Framework.Update -= Press;
+		RaceDirectDrive.Dispose();
 		SaveJumpCalibration();
 		AddonPressGuard.Detach(Framework);
 	}
@@ -391,18 +398,32 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	// 送鍵一律走這兩支，HeldKeys 才知道哪些鍵還按著。
+	// 直送模式下移動鍵只記成虛擬鍵（RaceDirectDrive），不送鍵。
 	private static void KeyDown(int code) {
+		if (RaceDirectDrive.TryKeyDown(code)) return;
 		HeldKeys.MarkDown(code);
 		SendMessage(mwh, WM_KEYDOWN, code, 0);
 	}
 
 	private static void KeyUp(int code) {
+		if (RaceDirectDrive.TryKeyUp(code)) return;
 		SendMessage(mwh, WM_KEYUP, code, 0);
 		HeldKeys.MarkUp(code);
 	}
 
+	// 停止用：送鍵按著的放開＋虛擬鍵清空。
+	private static void ReleaseHeldKeys() {
+		ReleaseSentKeys();
+		RaceDirectDrive.ClearKeys();
+	}
+
 	// 只補送「放開」，而且只給插件自己按下、還沒放開的鍵；沒有按著的鍵時什麼都不送。
-	private static void ReleaseHeldKeys() => HeldKeys.ReleaseAll(static code => SendMessage(mwh, WM_KEYUP, code, 0));
+	private static void ReleaseSentKeys() => HeldKeys.ReleaseAll(static code => SendMessage(mwh, WM_KEYUP, code, 0));
+
+	/// <summary>設定開著才掛 HandleInput（只試一次）；UI 勾選時也會呼叫。只在主執行緒呼叫。</summary>
+	internal static void EnsureDirectDrive() {
+		if (Configuration.DirectMovement) RaceDirectDrive.Init(SigScanner, GameInterop);
+	}
 
 	internal static unsafe AtkResNode* FirstAtkUnitBaseByType(AtkUldManager UldManager, int type) {
 		var node = FindFirstNodeByType(UldManager, type);
@@ -756,6 +777,15 @@ public sealed class Plugin : IDalamudPlugin {
 		_hotbarNoticeShown = true;
 		ChatGui.Print($"[LatihasChocobo] 道具／技能沒辦法直接觸發熱鍵列（{reason}），這次改用送鍵；送鍵需要遊戲視窗在前景。");
 		Log.Information($"[Hotbar] 直接觸發熱鍵列不可用，改用送鍵：{reason}");
+	}
+
+	// 設定開著但直送沒就緒：每次「開始」後在比賽中說一次。
+	private static void DirectDriveNotice() {
+		if (_directDriveNoticeShown) return;
+		_directDriveNoticeShown = true;
+		var why = RaceDirectDrive.State == RaceDirectDrive.InitState.NotTried ? "還沒掛上，重新勾選設定或重新載入插件" : RaceDirectDrive.StateDetail;
+		ChatGui.Print($"[LatihasChocobo] 加速／轉向沒辦法直接送指令（{why}），這次改用送鍵；送鍵需要遊戲視窗在前景。");
+		Log.Information($"[DirectDrive] 直送不可用，改用送鍵：{why}");
 	}
 
 	private static void LogTactic(string slot, string name, in RaceSituation s, string reason, string via) =>
@@ -1149,7 +1179,10 @@ public sealed class Plugin : IDalamudPlugin {
 			ResetResultClaim();
 			return;
 		}
-		var canSendKeys = TickForeground();
+		// 直送移動時不搶前景：前景讓位只管送鍵路徑。
+		var moveDirect = RaceDirectDrive.Active;
+		var canSendKeys = moveDirect ? mwh == IntPtr.Zero || GetForegroundWindow() == mwh : TickForeground();
+		if (Configuration.DirectMovement && !moveDirect) DirectDriveNotice();
 		TickResultClaim();
 		var direct = Configuration.DirectHotbar && ReadHotbar();
 		// Item — check first for fastest response
@@ -1195,9 +1228,9 @@ public sealed class Plugin : IDalamudPlugin {
 			LogThrottled("UpdateRacePercent", e);
 		}
 		if (!canSendKeys) {
-			ReleaseHeldKeys();
+			ReleaseSentKeys();
 			// 道具／技能能直接觸發熱鍵列時不需要前景：只略過下面的移動送鍵。
-			if (!direct) return;
+			if (!direct && !moveDirect) return;
 		}
 		// 用靜止物件計算速度
 		var nowTicks = NowTicks();
@@ -1209,6 +1242,7 @@ public sealed class Plugin : IDalamudPlugin {
 		// 按鍵不會卡住 —— 離開賽道時 TerritoryChanged 已經負責放開 PressTime 裡的所有鍵。
 		var player = ObjectTable.LocalPlayer;
 		if (player == null) return;
+		if (moveDirect) RaceDirectDrive.Feed(((CSCharacter*)player.Address)->Mode == CharacterModes.RaceChocobo);
 		// 進度只用遊戲任務清單的值：賽道記憶的路徑常是半段（排序斷掉），會把中段算成終點。
 		var progressPct = RaceProgressPct;
 		var useSkill2 = skill2Cooldown && (HpPercent > 70 || progressPct > 75) && progressPct > 5;
@@ -1219,7 +1253,7 @@ public sealed class Plugin : IDalamudPlugin {
 		// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
 		if (useSkill2 && UseRaceSlot(Configuration.KC_2, direct ? RaceHotbar.Ability2Slot : -1, HotbarSlotType.ChocoboRaceAbility, RaceHotbar.Ability2, canSendKeys, nowTicks, out _))
 			LastPress2 = nowTicks;
-		if (!canSendKeys) return;
+		if (!canSendKeys && !moveDirect) return;
 		L = Configuration.DisableSpeedUpWhenLowHP && HpPercent < RaceRemainingPct;
 		H = Configuration.EnableSpeedUpWhenHighHP && HpPercent - RaceRemainingPct >= 5;
 		var notSpeedHigh = !speedHigh || _random.NextDouble() * 100 < Configuration.SpeedHighW && !L || H;
@@ -1228,6 +1262,7 @@ public sealed class Plugin : IDalamudPlugin {
 		foreach (var (code, pressedAt) in PressTime) {
 			if (nowTicks - pressedAt <= PRESS_TIME) continue;
 			if (notSpeedHigh && code == Configuration.KC_W) continue;
+			if (!canSendKeys && !RaceDirectDrive.IsMoveKey(code)) continue;
 			KeyUp(code);
 		}
 		if (notSpeedHigh) TryPress(Configuration.KC_W);
