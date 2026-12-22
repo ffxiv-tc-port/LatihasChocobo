@@ -100,6 +100,12 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool _slotLayoutLogged;
 	// 直接觸發熱鍵列退回送鍵的提示：每次「開始」後最多一次。
 	private static bool _hotbarNoticeShown, _directDriveNoticeShown;
+	// 熱鍵列觸發的生效確認，索引 0 道具、1 技能 2、2 技能 3；每場重設。_hbPendingAt＝0 表示沒有待確認。
+	private static readonly long[] _hbPendingAt = new long[3];
+	private static readonly int[] _hbPendingId = new int[3];
+	private static readonly int[] _hbFailures = new int[3];
+	private static readonly bool[] _hbBroken = new bool[3];
+	private static bool _hbBrokenNoticeShown;
 	private static RaceStatus _raceStatusSeen;
 	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
@@ -717,7 +723,7 @@ public sealed class Plugin : IDalamudPlugin {
 		var item = smartItem ? RaceTactics.DecideItem(SlotItem, s) : TacticDecision.Wait;
 		s.ItemWaiting = s.HoldingItem && !item.Use;
 		if (item.Use && Configuration.AutoUseItem && now - _lastItemUse > 20_000_000L
-		    && UseRaceSlot(Configuration.KC_1, direct ? RaceHotbar.ItemSlot : -1, HotbarSlotType.ChocoboRaceItem, SlotItem, canSendKeys, now, out var itemVia)) {
+		    && UseRaceSlot(Configuration.KC_1, 0, direct ? RaceHotbar.ItemSlot : -1, HotbarSlotType.ChocoboRaceItem, SlotItem, canSendKeys, now, out var itemVia)) {
 			_lastItemUse = now;
 			LogTactic("道具", ItemName(SlotItem), s, item.Reason, itemVia);
 		}
@@ -733,7 +739,7 @@ public sealed class Plugin : IDalamudPlugin {
 		// 判斷不了（讀不到身上狀態）：2 號格照舊做法的條件，3 號格舊做法本來不按、維持不按。
 		if (d.Fallback) d = legacyCond ? new TacticDecision(true, "讀不到身上狀態，照舊做法") : TacticDecision.Wait;
 		if (!d.Use || now - _abilityLastPress[idx] < 20_000_000L) return;
-		if (!UseRaceSlot(key, hotbarIndex, HotbarSlotType.ChocoboRaceAbility, abilityId, canSendKeys, now, out var via)) return;
+		if (!UseRaceSlot(key, idx + 1, hotbarIndex, HotbarSlotType.ChocoboRaceAbility, abilityId, canSendKeys, now, out var via)) return;
 		_abilityLastPress[idx] = now;
 		_abilityPressed[idx] = true;
 		if (idx == 0) LastPress2 = now;
@@ -744,9 +750,14 @@ public sealed class Plugin : IDalamudPlugin {
 	/// 道具／技能的唯一送出點：熱鍵列那一格認得出就直接觸發（不需前景），否則送鍵（要 <paramref name="canSendKeys"/>）。
 	/// 回 false＝這一幀沒送出，呼叫端不記「按過」。
 	/// </summary>
-	private static bool UseRaceSlot(int key, int hotbarIndex, HotbarSlotType type, int id, bool canSendKeys, long now, out string via) {
-		if (hotbarIndex >= 0 && RaceHotbar.Execute(hotbarIndex, type, id)) {
+	private static bool UseRaceSlot(int key, int kind, int hotbarIndex, HotbarSlotType type, int id, bool canSendKeys, long now, out string via) {
+		if (hotbarIndex >= 0 && !_hbBroken[kind] && RaceHotbar.Execute(hotbarIndex, type, id)) {
 			via = "熱鍵列";
+			// 技能只在遊戲能力狀態可信時確認（用過會變成不可用）；不可信就不判、不會誤判成沒生效。
+			if (kind == 0 || _actionStatusEverReady && !_actionStatusDistrust) {
+				_hbPendingAt[kind] = now;
+				_hbPendingId[kind] = id;
+			}
 			return true;
 		}
 		via = "送鍵";
@@ -754,6 +765,46 @@ public sealed class Plugin : IDalamudPlugin {
 		PressTime[key] = now;
 		KeyDown(key);
 		return true;
+	}
+
+	/// <summary>
+	/// 熱鍵列觸發後 2 秒內要看到生效：道具＝那一格不再是同一個道具；技能＝遊戲能力狀態變成不可用。
+	/// 沒生效就放開冷卻讓它馬上再試；連續 2 次沒生效＝這場那一格改回送鍵（送鍵要前景，背景時這場不再用它）。
+	/// </summary>
+	private static void CheckHotbarEffect(bool direct, long now, bool canSendKeys) {
+		for (var kind = 0; kind < 3; kind++) {
+			if (_hbPendingAt[kind] == 0) continue;
+			// 這一幀讀不到熱鍵列＝判斷不了，作廢這次確認、不算失敗。
+			if (!direct) { _hbPendingAt[kind] = 0; continue; }
+			var id = _hbPendingId[kind];
+			var effective = kind == 0
+				? RaceHotbar.ItemSlot < 0 || RaceHotbar.Item != id
+				: AbilityActionStatus(id) > 0;
+			if (effective) {
+				_hbPendingAt[kind] = 0;
+				_hbFailures[kind] = 0;
+				continue;
+			}
+			if (now - _hbPendingAt[kind] < 20_000_000L) continue;
+			_hbPendingAt[kind] = 0;
+			var label = kind == 0 ? "道具" : $"技能 {kind + 1}";
+			if (kind == 0) _lastItemUse = 0;
+			else {
+				_abilityLastPress[kind - 1] = 0;
+				_abilityPressed[kind - 1] = false;
+				if (kind == 1) LastPress2 = 0;
+			}
+			if (++_hbFailures[kind] < 2) {
+				Log.Information($"[Hotbar] 直接觸發{label}（{id}）後 2 秒沒生效，再試一次");
+				continue;
+			}
+			_hbBroken[kind] = true;
+			Log.Information($"[Hotbar] 直接觸發{label}（{id}）連續 2 次沒生效，這場{label}改用送鍵{(canSendKeys ? "" : "（遊戲在背景，送鍵要等切回前景）")}");
+			if (canSendKeys && !_hbBrokenNoticeShown) {
+				_hbBrokenNoticeShown = true;
+				ChatGui.Print($"[LatihasChocobo] 直接觸發熱鍵列的{label}沒有生效，這場{label}改用送鍵；送鍵需要遊戲視窗在前景。");
+			}
+		}
 	}
 
 	// 回 true＝這一幀道具／技能可以直接觸發熱鍵列。函式或模組拿不到＝退回送鍵並提示；格子還沒出現（開場）不提示。
@@ -858,6 +909,10 @@ public sealed class Plugin : IDalamudPlugin {
 		Array.Clear(_abilityPressed);
 		_actionStatusEverReady = _actionStatusDistrust = false;
 		_slotLayoutLogged = false;
+		Array.Clear(_hbPendingAt);
+		Array.Clear(_hbFailures);
+		Array.Clear(_hbBroken);
+		_hbBrokenNoticeShown = false;
 		_raceStatusSeen = RaceStatus.None;
 		HpPercent = -1;
 		RaceProgressPct = -1;
@@ -1185,6 +1240,7 @@ public sealed class Plugin : IDalamudPlugin {
 		if (Configuration.DirectMovement && !moveDirect) DirectDriveNotice();
 		TickResultClaim();
 		var direct = Configuration.DirectHotbar && ReadHotbar();
+		CheckHotbarEffect(direct, NowTicks(), canSendKeys);
 		// Item — check first for fastest response
 		canUseItem = CanUseItem();
 		var smart = Configuration.SmartItemSkill;
@@ -1198,7 +1254,7 @@ public sealed class Plugin : IDalamudPlugin {
 		if (!smartItem && Configuration.AutoUseItem && (canUseItem || legacyItemIndex >= 0) && NowTicks() - _lastItemUse > 100_000_000L) {
 			var itemNow = NowTicks();
 			// 送鍵時用 PressTime 機制持按 PRESS_TIME ms 後才放開，避免 0ms 按鍵被遊戲忽略
-			if (UseRaceSlot(Configuration.KC_1, legacyItemIndex, HotbarSlotType.ChocoboRaceItem, RaceHotbar.Item, canSendKeys, itemNow, out _))
+			if (UseRaceSlot(Configuration.KC_1, 0, legacyItemIndex, HotbarSlotType.ChocoboRaceItem, RaceHotbar.Item, canSendKeys, itemNow, out _))
 				_lastItemUse = itemNow;
 		}
 		// End
@@ -1251,7 +1307,7 @@ public sealed class Plugin : IDalamudPlugin {
 		if (smart || Configuration.SmartPacing) status = ReadRaceStatus(player, out statusKnown);
 		if (smart) useSkill2 = TickTactics(player, progressPct, status, statusKnown, nowTicks, smartItem, useSkill2, direct, canSendKeys);
 		// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
-		if (useSkill2 && UseRaceSlot(Configuration.KC_2, direct ? RaceHotbar.Ability2Slot : -1, HotbarSlotType.ChocoboRaceAbility, RaceHotbar.Ability2, canSendKeys, nowTicks, out _))
+		if (useSkill2 && UseRaceSlot(Configuration.KC_2, 1, direct ? RaceHotbar.Ability2Slot : -1, HotbarSlotType.ChocoboRaceAbility, RaceHotbar.Ability2, canSendKeys, nowTicks, out _))
 			LastPress2 = nowTicks;
 		if (!canSendKeys && !moveDirect) return;
 		L = Configuration.DisableSpeedUpWhenLowHP && HpPercent < RaceRemainingPct;
