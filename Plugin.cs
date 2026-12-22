@@ -22,6 +22,7 @@ using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using static LatihasChocobo.Constant;
 using HotbarSlotType = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlotType;
+using AtkValueType = FFXIVClientStructs.FFXIV.Component.GUI.ValueType;
 using CSCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
 using CharacterModes = FFXIVClientStructs.FFXIV.Client.Game.Character.CharacterModes;
 
@@ -57,6 +58,9 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool _manualStartNoticePending;
 	internal static int LastRaceExpGain;
 	private static short _expOnRaceEnter;
+	// 賽後一行（比較改動前後成績用）：進賽道時的 MGP（-1＝讀不到或還沒進）、結果視窗第一次出現時抄的 AtkValues。
+	private static long _mgpOnRaceEnter = -1;
+	private static string? _resultDump;
 	private static short _expMaxOnRaceEnter;
 	private static ushort _raceStartTerritory;
 	private static readonly Random _random = new();
@@ -85,6 +89,15 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool _paceSprinting;
 	private static int _paceState = -1;
 	private static float _superSprintFromProgress = -1, _superSprintFromHp;
+	private static long _superSprintFromMs;
+	// 配速的體力消耗：本場實測；不夠就用上一場量到的（整個插件生命週期，不存檔）。
+	private static DrainMeter _drain;
+	private static float _lastCruiseDrain = RaceTactics.DefaultCruiseDrain, _lastSprintDrain = RaceTactics.DefaultSprintDrain;
+	// 賽後一行的體力曲線：每 10% 第一次到達時的體力與秒數（秒數 -1＝沒到），每段的加速幀比例；
+	// 平均速度分巡航／加速／體力 0 三桶。預先配置，每幀只寫值。
+	private static readonly float[] _curveHp = new float[11], _speedSum = new float[3];
+	private static readonly float[] _curveSec = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+	private static readonly int[] _curveHold = new int[10], _curveFrames = new int[10], _speedN = new int[3];
 	private static long _lastItemUse;
 	private static long LastPress2;
 	// 看時機使用（SmartItemSkill）：每幀從技能列重認的格位內容；-1／0＝這一幀認不出。
@@ -694,6 +707,7 @@ public sealed class Plugin : IDalamudPlugin {
 			if (ahead > 0 && dist <= RaceTactics.AheadRange) s.RivalAhead = true;
 			if (ahead > 0 && ahead <= RaceTactics.AheadCloseRange && lateral <= RaceTactics.AheadCloseLateral) s.RivalAheadClose = true;
 			if (ahead < 0 && dist <= RaceTactics.BehindRange) s.RivalBehindNear = true;
+			if (ahead < 0 && dist <= RaceTactics.AheadRange) s.RivalBehind = true;
 		}
 	}
 
@@ -718,7 +732,7 @@ public sealed class Plugin : IDalamudPlugin {
 		s.AnyAbilitySpent = _abilityPressed[0] && SlotAbility2 > 0 && !ready2 || _abilityPressed[1] && SlotAbility3 > 0 && !ready3;
 		if (!_slotLayoutLogged && progress >= 10) {
 			_slotLayoutLogged = true;
-			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{AbilityLabel(SlotAbility3)}（圖示 {SlotIcon3Raw}：-1＝讀不到材質、-2＝找不到按鍵 3 的格）；寵物熱鍵列 {PetHotbarSummary()}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）；直接觸發熱鍵列 {(direct ? $"道具格 {RaceHotbar.ItemSlot}、技能格 {RaceHotbar.Ability2Slot}／{RaceHotbar.Ability3Slot}" : Configuration.DirectHotbar ? $"不可用（{RaceHotbar.LastStatus}）" : "關")}");
+			Log.Info($"[Tactics] 本場技能列：道具格 {(SlotItem < 0 ? "認不出" : SlotItem.ToString())}、技能 2＝{AbilityLabel(SlotAbility2)}、技能 3＝{Skill3Label(direct)}（圖示 {SlotIcon3Raw}：-1＝讀不到材質、-2＝找不到按鍵 3 的格）；寵物熱鍵列 {PetHotbarSummary()}；技能 2 遊戲狀態碼 {(SlotAbility2 > 0 ? AbilityActionStatus(SlotAbility2) : -2)}（0＝可用、-1＝讀不到、-2＝沒查）；直接觸發熱鍵列 {(direct ? $"道具格 {RaceHotbar.ItemSlot}、技能格 {RaceHotbar.Ability2Slot}／{RaceHotbar.Ability3Slot}" : Configuration.DirectHotbar ? $"不可用（{RaceHotbar.LastStatus}）" : "關")}；陸行鳥 {ChocoboSummary()}");
 			if (Configuration.DirectHotbar && RaceHotbar.LastStatus == RaceHotbar.ReadStatus.NoRaceSlots) HotbarFallbackNotice("熱鍵列上沒有賽鳥的道具或技能");
 		}
 
@@ -862,19 +876,62 @@ public sealed class Plugin : IDalamudPlugin {
 
 	/// <summary>配速看時機：回傳這一幀要不要按住加速；體力或進度不知道就回 <paramref name="legacyHold"/>（舊做法）。只在狀態切換時記一行。</summary>
 	private static bool TickPace(bool legacyHold, RaceStatus status, float progress) {
-		var d = RaceTactics.DecidePace(HpPercent, progress, status, _paceSprinting);
+		var free = (status & (RaceStatus.Tireless | RaceStatus.SuperSprint)) != 0;
+		_drain.Feed(HpPercent, progress, _paceSprinting, free);
+		var cruise = _drain.Cruise(_lastCruiseDrain);
+		var sprint = _drain.Sprint(_lastSprintDrain);
+		var d = RaceTactics.DecidePace(HpPercent, progress, status, _paceSprinting, cruise, sprint);
+		if (!d.Fallback) RecordPaceCurve(progress, d.Use, free);
 		var state = d.Fallback ? 2 : d.Use ? 1 : 0;
 		if (state != _paceState) {
 			_paceState = state;
 			if (d.Fallback)
 				Log.Info($"[Tactics] 配速：體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、進度 {ProgressText(progress)} 還沒讀到，暫時照舊做法");
 			else
-				Log.Info($"[Tactics] 配速：{(d.Use ? "按住加速" : "放開加速")}：體力 {HpPercent:F0}%、進度 {ProgressText(progress)}（剩餘 {RemainingText(progress)}）、身上 {status}；理由：{d.Reason}");
+				Log.Info($"[Tactics] 配速：{(d.Use ? "按住加速" : "放開加速")}：體力 {HpPercent:F0}%、進度 {ProgressText(progress)}（剩餘 {RemainingText(progress)}）、身上 {status}、每 1% 路程耗體力 巡航 {cruise:F2}／加速 {sprint:F2}；理由：{d.Reason}");
 		}
 		if (d.Fallback) return legacyHold;
 		_paceSprinting = d.Use;
 		return d.Use;
 	}
+
+	private static void RecordPaceCurve(float progress, bool hold, bool free) {
+		var idx = Math.Clamp((int)(progress / 10f), 0, 10);
+		var sec = _raceRunningSinceMs == 0 ? 0f : (Environment.TickCount64 - _raceRunningSinceMs) / 1000f;
+		for (var k = 0; k <= idx; k++) {
+			if (_curveSec[k] >= 0) continue;
+			_curveSec[k] = sec;
+			_curveHp[k] = HpPercent;
+		}
+		var bucket = Math.Min(idx, 9);
+		_curveFrames[bucket]++;
+		if (hold) _curveHold[bucket]++;
+		if (free || CurrentSpeed <= 0f) return;
+		var kind = HpPercent <= 0 ? 2 : hold ? 1 : 0;
+		_speedSum[kind] += CurrentSpeed;
+		_speedN[kind]++;
+	}
+
+	// 賽後一行：體力曲線、本場實測耗量、平均速度。量夠的耗量留給下一場當起始值。
+	private static void LogPaceSummary() {
+		if (_curveSec[0] < 0) return;
+		var sb = new System.Text.StringBuilder("[Tactics] 配速紀錄：體力曲線");
+		for (var k = 0; k <= 10; k++) {
+			if (_curveSec[k] < 0) break;
+			sb.Append(' ').Append(k * 10).Append("%:").Append(_curveHp[k].ToString("F0")).Append('(').Append(_curveSec[k].ToString("F0")).Append('s');
+			if (k < 10 && _curveFrames[k] > 0) sb.Append("，加速 ").Append(100 * _curveHold[k] / _curveFrames[k]).Append('%');
+			sb.Append(')');
+		}
+		sb.Append($"；實測每 1% 路程耗體力 巡航 {DrainText(_drain.CruiseHp, _drain.CruiseProgress)}、加速 {DrainText(_drain.SprintHp, _drain.SprintProgress)}");
+		sb.Append($"；平均速度 巡航 {SpeedText(0)}、加速 {SpeedText(1)}、體力 0 時 {SpeedText(2)} u/s");
+		_lastCruiseDrain = _drain.Cruise(_lastCruiseDrain);
+		_lastSprintDrain = _drain.Sprint(_lastSprintDrain);
+		sb.Append($"；下一場起始 巡航 {_lastCruiseDrain:F2}／加速 {_lastSprintDrain:F2}");
+		Log.Info(sb.ToString());
+	}
+
+	private static string DrainText(float hp, float progress) => progress > 0 ? $"{hp / progress:F2}（樣本 {progress:F0}%）" : "?（沒有樣本）";
+	private static string SpeedText(int kind) => _speedN[kind] > 0 ? (_speedSum[kind] / _speedN[kind]).ToString("F1") : "?";
 
 	// 超級衝刺每 1% 路程耗多少體力沒有官方數字：每次結束記一行實測，用來校正 RaceTactics.SuperSprintHpPerProgress。
 	private static void TrackSuperSprint(in RaceSituation s) {
@@ -883,9 +940,10 @@ public sealed class Plugin : IDalamudPlugin {
 		if (on && _superSprintFromProgress < 0 && s.Progress >= 0) {
 			_superSprintFromProgress = s.Progress;
 			_superSprintFromHp = s.Hp;
+			_superSprintFromMs = Environment.TickCount64;
 		} else if (!on && _superSprintFromProgress >= 0) {
 			var dist = s.Progress - _superSprintFromProgress;
-			Log.Info($"[Tactics] 超級衝刺結束：進度 {_superSprintFromProgress:F0}%→{ProgressText(s.Progress)}、體力 {_superSprintFromHp:F0}%→{s.Hp:F0}%（每 1% 路程約耗體力 {(dist > 0 ? $"{(_superSprintFromHp - s.Hp) / dist:F1}" : "?")}）");
+			Log.Info($"[Tactics] 超級衝刺結束：持續 {(Environment.TickCount64 - _superSprintFromMs) / 1000f:F1} 秒、進度 {_superSprintFromProgress:F0}%→{ProgressText(s.Progress)}、體力 {_superSprintFromHp:F1}%→{s.Hp:F1}%（每 1% 路程約耗體力 {(dist > 0 ? $"{(_superSprintFromHp - s.Hp) / dist:F1}" : "?")}）");
 			_superSprintFromProgress = -1;
 		}
 	}
@@ -917,6 +975,20 @@ public sealed class Plugin : IDalamudPlugin {
 		return $"{(string.IsNullOrEmpty(name) ? $"#{id}" : name)}（{(RaceTactics.IsActiveAbility(id) ? "主動" : "被動")}）";
 	}
 
+	// 熱鍵列讀得到、只有一個賽鳥技能格＝這隻陸行鳥只有一個主動能力（另一個是被動，不上熱鍵列），不是認不出。
+	private static string Skill3Label(bool direct) =>
+		SlotAbility3 > 0 ? AbilityLabel(SlotAbility3)
+		: direct && RaceHotbar.Ability2Slot >= 0 && RaceHotbar.Ability3Slot < 0 ? "沒有（熱鍵列只有一個賽鳥技能）"
+		: "認不出";
+
+	// 診斷用（每場一次）：能力值與先天／後天能力，給離線調配速係數對照。
+	private static unsafe string ChocoboSummary() {
+		if (!RaceChocoboManagerAvailable) return "讀不到";
+		var m = RaceChocoboManager.Instance();
+		if (m == null) return "讀不到";
+		return $"最高速度 {m->MaximumSpeed}、加速力 {m->Acceleration}、體力 {m->Endurance}、持久力 {m->Stamina}、適應力 {m->Cunning}；先天性能力 {AbilityLabel(m->AbilityHereditary)}、後天性能力 {AbilityLabel(m->AbilityLearned)}";
+	}
+
 	private static void ResetTactics() {
 		_heldItemId = 0;
 		_heldItemSince = 0;
@@ -935,6 +1007,12 @@ public sealed class Plugin : IDalamudPlugin {
 		_paceSprinting = false;
 		_paceState = -1;
 		_superSprintFromProgress = -1;
+		_drain = default;
+		Array.Fill(_curveSec, -1f);
+		Array.Clear(_curveHold);
+		Array.Clear(_curveFrames);
+		Array.Clear(_speedSum);
+		Array.Clear(_speedN);
 		RaceDirectDrive.Stalled = false;
 	}
 
@@ -1279,6 +1357,7 @@ public sealed class Plugin : IDalamudPlugin {
 		// End
 		try {
 			var ptr = GameGui.GetAddonByName("RaceChocoboResult", 1).Address;
+			if (ptr != IntPtr.Zero && _resultDump == null) _resultDump = DumpAtkValues((AtkUnitBase*)ptr);
 			if (ptr == IntPtr.Zero) {
 				_resultFirstSeenSeq = 0;
 			} else if (ResultClaimCoversWindow()) {
@@ -1463,6 +1542,38 @@ public sealed class Plugin : IDalamudPlugin {
 	// 換角色時等級要重新起算，否則上一個角色的 39 會和這個角色的 40 湊成「升級」。
 	private static void OnLogout(int type, int code) => _lastRank = 0;
 
+	// 函式特徵碼對不上時 CS 的成員函式指標是 null，直接呼叫＝崩潰；Instance() 解不出位址擲可攔的例外。
+	private static unsafe long GoldSaucerCoin() {
+		if (InventoryManager.MemberFunctionPointers.GetGoldSaucerCoin == null) return -1;
+		try {
+			var im = InventoryManager.Instance();
+			return im == null ? -1 : im->GetGoldSaucerCoin();
+		} catch (InvalidOperationException) {
+			return -1;
+		}
+	}
+
+	// 診斷用（每場一次）：結果視窗的 AtkValues 整份，字串截短；給下一輪對出名次在哪一格。
+	private static unsafe string DumpAtkValues(AtkUnitBase* addon) {
+		if (addon->AtkValues == null || addon->AtkValuesCount == 0) return "（沒有 AtkValues）";
+		var n = Math.Min((int)addon->AtkValuesCount, 160);
+		var sb = new System.Text.StringBuilder();
+		sb.Append("共 ").Append(addon->AtkValuesCount).Append(" 格");
+		for (var i = 0; i < n; i++) {
+			ref var v = ref addon->AtkValues[i];
+			var t = v.Type;
+			sb.Append(' ').Append(i).Append('=');
+			if (t == AtkValueType.Int) sb.Append(v.Int);
+			else if (t == AtkValueType.UInt) sb.Append(v.UInt).Append('u');
+			else if (t == AtkValueType.Bool) sb.Append(v.Byte != 0 ? "T" : "F");
+			else if (t is AtkValueType.String or AtkValueType.ManagedString or AtkValueType.String8) {
+				var str = v.String.Value == null ? "null" : v.String.ToString();
+				sb.Append('"').Append(str.Length > 24 ? str[..24] : str).Append('"');
+			} else sb.Append('#').Append((int)t);
+		}
+		return sb.ToString();
+	}
+
 	private static unsafe (short exp, short max) GetCurrentExp() {
 		if (!RaceChocoboManagerAvailable) return (0, 0);
 		var mgr = RaceChocoboManager.Instance();
@@ -1479,6 +1590,8 @@ public sealed class Plugin : IDalamudPlugin {
 			ResetTactics();
 			_raceEnteredTicks = NowTicks();
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
+			_mgpOnRaceEnter = GoldSaucerCoin();
+			_resultDump = null;
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
 				if (DelayTicket.IsCurrent(ticket) && SessionActive && !StopLatched && InRace()) isRunning = true;
@@ -1506,10 +1619,12 @@ public sealed class Plugin : IDalamudPlugin {
 				}
 				if (Configuration.SmartItemSkill && _slotLayoutLogged)
 					Log.Info($"[Tactics] 本場身上出現過的賽鳥狀態：{_raceStatusSeen}；遊戲能力狀態{(_actionStatusDistrust ? "不可信，改用按過沒" : _actionStatusEverReady ? "正常" : "沒回報過可用")}；最後讀到進度 {ProgressText(RaceProgressPct)}");
+				if (Configuration.SmartPacing) LogPaceSummary();
 				ResetTactics();
 				_raceStartTerritory = 0;
 			}
 			SaveJumpCalibration();
+			var expKnown = false;
 			if (_expOnRaceEnter > 0 || _expMaxOnRaceEnter > 0) {
 				var (expAfter, maxAfter) = GetCurrentExp();
 				if (maxAfter == _expMaxOnRaceEnter)
@@ -1518,6 +1633,13 @@ public sealed class Plugin : IDalamudPlugin {
 					LastRaceExpGain = _expMaxOnRaceEnter - _expOnRaceEnter + expAfter;
 				_expOnRaceEnter = 0;
 				_expMaxOnRaceEnter = 0;
+				expKnown = true;
+			}
+			if (_mgpOnRaceEnter >= 0 || _resultDump != null) {
+				var mgp = GoldSaucerCoin();
+				Log.Info($"[Result] 本場：獲得 MGP {(mgp >= 0 && _mgpOnRaceEnter >= 0 ? (mgp - _mgpOnRaceEnter).ToString() : "?")}、經驗 {(expKnown ? LastRaceExpGain.ToString() : "?")}；結果視窗資料（名次欄位還沒對位，先整份記下）：{_resultDump ?? "沒看到結果視窗"}");
+				_mgpOnRaceEnter = -1;
+				_resultDump = null;
 			}
 		}
 		if (Configuration.AutoDuty && InAutoDutyTerritory()) {

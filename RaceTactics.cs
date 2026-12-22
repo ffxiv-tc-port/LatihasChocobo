@@ -28,7 +28,7 @@ internal struct RaceSituation {
 	public RaceStatus Status;
 	public bool StatusKnown;
 	public int RivalsNear;
-	public bool RivalAhead, RivalAheadClose, RivalBehindNear, CofferAhead;
+	public bool RivalAhead, RivalAheadClose, RivalBehindNear, RivalBehind, CofferAhead;
 	public bool HoldingItem;
 	public float ItemHeldSeconds;
 	// 持有的道具這一幀還沒到時機（由 DecideItem 算出後填入，給「道具變換」用）。
@@ -47,12 +47,14 @@ internal readonly record struct TacticDecision(bool Use, string Reason, bool Fal
 internal static class RaceTactics {
 	public const int NoItemIcon = 70101;
 	public const float NearRange = 10f, AheadRange = 60f, AheadCloseRange = 8f, AheadCloseLateral = 2.5f;
-	public const float BehindRange = 20f, CofferRange = 30f, CofferLateral = 8f;
+	// 道具箱只算擋在路線上的（太寬＝幾乎每一幀都「前方有道具箱」，好道具被當成要騰位子丟掉）。
+	public const float BehindRange = 20f, CofferRange = 20f, CofferLateral = 4f;
 	public const float MaxHoldSeconds = 30f, DumpProgress = 95f, ParadigmHoldSeconds = 5f;
-	// 配速門檻取自 Saucy（wahcobo）：體力＋進度 ≥100 才開始加速，加速中掉到 88→99（隨進度上升）以下才放開，47% 起全開。
-	public const float PaceStartBudget = 100f, PaceKeepStart = 88f, PaceKeepEnd = 99f, PaceFinal = 47f, PaceEmptyHp = 3f;
-	// 超級衝刺：體力夠撐到終點（每 1% 路程約耗 SuperSprintHpPerProgress 體力，實測下限）才提早用；否則留到終盤。
-	public const float SuperSprintEarliest = 50f, SuperSprintHpPerProgress = 3f, SuperSprintLate = 85f;
+	// 配速：每 1% 路程的體力消耗（放開加速＝巡航、按住加速）。本場量到夠多就用實測（DrainMeter），否則用上一場或下面的預設值。
+	public const float DefaultCruiseDrain = 1.15f, DefaultSprintDrain = 1.5f;
+	public const float PaceSurplusStart = 4f, PaceLateAll = 80f, PaceEmptyHp = 3f;
+	// 超級衝刺：體力夠撐到終點（每 1% 路程約耗 SuperSprintHpPerProgress 體力，實測下限）才提早用；否則留到終盤。體力太少開了只撐一兩秒。
+	public const float SuperSprintEarliest = 50f, SuperSprintHpPerProgress = 3f, SuperSprintLate = 80f, SuperSprintMinHp = 5f;
 	// 進賽道後這麼多秒內，本場第一筆超過 StaleProgressMax 的進度當成舊畫面殘留。
 	public const float StaleProgressSeconds = 3f, StaleProgressMax = 20f;
 
@@ -128,18 +130,19 @@ internal static class RaceTactics {
 		!(firstThisRace && secondsSinceRaceEntry < StaleProgressSeconds && pct > StaleProgressMax);
 
 	/// <summary>
-	/// 配速：這一幀要不要按住加速。<paramref name="sprinting"/>＝上一幀的決定（遲滯用）。
-	/// 體力或進度不知道＝Unknown，呼叫端照舊做法。刻意不看「超速」：ChocoboPilot 實測躲超速損失的時間比省下的體力多。
+	/// 配速：這一幀要不要按住加速。<paramref name="sprinting"/>＝上一幀的決定（遲滯用）；<paramref name="cruiseDrain"/>／<paramref name="sprintDrain"/>＝每 1% 路程的體力消耗。
+	/// 先保證巡航撐得到終點，多出來的體力才拿去加速；夠全程加速就全開。體力或進度不知道＝Unknown，呼叫端照舊做法。
+	/// 刻意不看「超速」：ChocoboPilot 實測躲超速損失的時間比省下的體力多。
 	/// </summary>
-	public static TacticDecision DecidePace(float hp, float progress, RaceStatus status, bool sprinting) {
+	public static TacticDecision DecidePace(float hp, float progress, RaceStatus status, bool sprinting, float cruiseDrain, float sprintDrain) {
 		if (hp < 0 || progress < 0) return TacticDecision.Unknown;
 		if ((status & (RaceStatus.Tireless | RaceStatus.SuperSprint)) != 0) return new(true, "體力消耗無效或超級衝刺中");
-		if (progress >= PaceFinal) return new(true, "終盤全開");
 		if (hp <= PaceEmptyHp) return new(false, "體力見底");
-		var run = progress / 100f;
-		var keep = PaceKeepStart + (PaceKeepEnd - PaceKeepStart) * run * run;
-		return hp + progress >= (sprinting ? keep : PaceStartBudget)
-			? new(true, "體力＋進度足夠") : new(false, "保留體力");
+		var remaining = 100f - progress;
+		if (hp >= remaining * sprintDrain) return new(true, "體力夠全程加速到終點");
+		if (hp - remaining * cruiseDrain >= (sprinting ? 0f : PaceSurplusStart)) return new(true, "巡航到終點後體力還有剩");
+		if (progress >= PaceLateAll) return new(true, "終盤");
+		return new(false, "保留體力：巡航到終點都不夠");
 	}
 
 	public static TacticDecision DecideItem(int itemId, in RaceSituation s) {
@@ -147,19 +150,23 @@ internal static class RaceTactics {
 		var ready = ItemReady(itemId, s, out var reason);
 		if (ready) return new(true, reason);
 		if (s.Progress >= DumpProgress) return new(true, "終點前用掉");
+		if (IsKeeper(itemId)) return TacticDecision.Wait;
 		if (s.CofferAhead) return new(true, "前方有道具箱：持有道具時撿到的道具會被吞掉");
 		if (s.ItemHeldSeconds >= MaxHoldSeconds) return new(true, "持有過久");
 		return TacticDecision.Wait;
 	}
 
+	// 等時機比換一個隨機道具值得的：體力類（等到不溢補／見底才用）、體力互換（等體力比前面低）。
+	private static bool IsKeeper(int itemId) => itemId is 1 or 2 or 10;
+
 	private static bool ItemReady(int itemId, in RaceSituation s, out string reason) {
 		switch (itemId) {
 			case 1:
-				reason = "體力低或終盤，且補量不溢出";
-				return s.Hp <= 90 && (s.Hp <= 70 || s.Progress >= 80);
-			case 2:
-				reason = "體力低、終盤或超級衝刺中";
-				return !s.Has(RaceStatus.Tireless) && (s.Hp <= 60 || s.Progress >= 75 || s.Has(RaceStatus.SuperSprint));
+				reason = "補量不溢出";
+				return s.Hp <= 90;
+			case 2: // 體力 0 時用還會回一點體力
+				reason = "體力見底、終盤或超級衝刺中";
+				return !s.Has(RaceStatus.Tireless) && (s.Hp <= 1 || s.Progress >= 88 || s.Has(RaceStatus.SuperSprint));
 			case 3:
 				reason = "可加速且正前方沒有被擋";
 				return !s.Has(RaceStatus.SuperSprint | RaceStatus.Lamed | RaceStatus.Heavy) && !s.RivalAheadClose;
@@ -182,7 +189,7 @@ internal static class RaceTactics {
 				return s.Hp <= 50 && s.RivalAhead;
 			case 11:
 				reason = "後方有對手";
-				return s.RivalBehindNear;
+				return s.RivalBehind;
 			default:
 				reason = "";
 				return true;
@@ -198,8 +205,7 @@ internal static class RaceTactics {
 					? new(true, "體力偏低或後半段，衝刺不耗體力") : TacticDecision.Wait;
 			case 2: { // 療傷 6／9／12%
 				var amount = (abilityId - 3) * 3f + 3f;
-				return s.Hp <= 100 - amount && (s.Hp <= 40 || s.Progress >= 85)
-					? new(true, "體力低或終盤，且補量不溢出") : TacticDecision.Wait;
+				return s.Hp <= 100 - amount ? new(true, "補量不溢出") : TacticDecision.Wait;
 			}
 			case 3: // 復原
 				if (!s.StatusKnown) return TacticDecision.Unknown;
@@ -228,7 +234,7 @@ internal static class RaceTactics {
 			case 19: // 鳥羽結界
 				return s.RivalsNear >= 1 ? new(true, "附近有對手") : TacticDecision.Wait;
 			case 20: // 超級衝刺：持續到體力歸零，太早開＝後半段沒體力
-				if (s.Hp <= 0) return TacticDecision.Wait;
+				if (s.Hp < SuperSprintMinHp) return TacticDecision.Wait;
 				if (s.Progress >= SuperSprintEarliest && s.Hp >= SuperSprintHpPerProgress * (100f - s.Progress))
 					return new(true, "體力夠超級衝刺到終點");
 				return s.Progress >= SuperSprintLate ? new(true, "終盤") : TacticDecision.Wait;
@@ -236,4 +242,49 @@ internal static class RaceTactics {
 				return TacticDecision.Wait;
 		}
 	}
+}
+
+/// <summary>
+/// 本場實測每 1% 路程的體力消耗，巡航與按住加速分開累計。只算體力有在掉、沒有免耗狀態的區間；
+/// 換模式、回血、讀不到時重設起點（那一段不算）。值型別、不配置。
+/// </summary>
+internal struct DrainMeter {
+	public const float MinSampleProgress = 8f;
+	private float _anchorHp, _anchorProgress;
+	private bool _anchored, _anchorHolding;
+	public float CruiseHp, CruiseProgress, SprintHp, SprintProgress;
+
+	public void Feed(float hp, float progress, bool holding, bool free) {
+		if (hp <= 0 || progress < 0 || free) {
+			_anchored = false;
+			return;
+		}
+		if (!_anchored || holding != _anchorHolding || hp > _anchorHp || progress < _anchorProgress) {
+			Anchor(hp, progress, holding);
+			return;
+		}
+		var dp = progress - _anchorProgress;
+		if (dp < 1f) return;
+		if (holding) {
+			SprintHp += _anchorHp - hp;
+			SprintProgress += dp;
+		} else {
+			CruiseHp += _anchorHp - hp;
+			CruiseProgress += dp;
+		}
+		Anchor(hp, progress, holding);
+	}
+
+	private void Anchor(float hp, float progress, bool holding) {
+		_anchored = true;
+		_anchorHp = hp;
+		_anchorProgress = progress;
+		_anchorHolding = holding;
+	}
+
+	public readonly float Cruise(float fallback) =>
+		CruiseProgress >= MinSampleProgress ? Math.Clamp(CruiseHp / CruiseProgress, 0.6f, 2f) : fallback;
+
+	public readonly float Sprint(float fallback) =>
+		SprintProgress >= MinSampleProgress ? Math.Clamp(SprintHp / SprintProgress, 0.8f, 3f) : fallback;
 }
