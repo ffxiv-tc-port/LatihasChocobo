@@ -98,6 +98,7 @@ public sealed class Plugin : IDalamudPlugin {
 	private static long _superSprintFromMs;
 	// 配速的體力消耗：本場實測；不夠就用上一場量到的（整個插件生命週期，不存檔）。
 	private static DrainMeter _drain;
+	private static int _paceFlagFrames, _paceFlagOn, _paceManual;
 	private static float _lastCruiseDrain = RaceTactics.DefaultCruiseDrain, _lastSprintDrain = RaceTactics.DefaultSprintDrain;
 	// 賽後一行的體力曲線：每 10% 第一次到達時的體力與秒數（秒數 -1＝沒到），每段的加速幀比例；
 	// 平均速度分巡航／加速／體力 0 三桶。預先配置，每幀只寫值。
@@ -901,8 +902,14 @@ public sealed class Plugin : IDalamudPlugin {
 	/// <summary>配速看時機：回傳這一幀要不要按住加速；體力或進度不知道就回 <paramref name="legacyHold"/>（舊做法）。只在狀態切換時記一行。</summary>
 	private static bool TickPace(bool legacyHold, RaceStatus status, float progress) {
 		var free = (status & (RaceStatus.Tireless | RaceStatus.SuperSprint)) != 0;
-		// 失控＝不管按不按都在加速耗體力，那一段不算進巡航／加速耗量。
-		_drain.Feed(HpPercent, progress, _paceSprinting, free || (status & RaceStatus.Frenzied) != 0);
+		// 耗量依遊戲實際的加速旗標分類（玩家自己按 W 也算加速）；旗標讀不到、減速中、失控（不管按不按都在加速耗體力）都不取樣。
+		var flagKnown = RaceDirectDrive.TryGetInputFlags(out var accelOn, out var braking);
+		_drain.Feed(HpPercent, progress, accelOn, free || !flagKnown || braking || (status & RaceStatus.Frenzied) != 0);
+		if (flagKnown) {
+			_paceFlagFrames++;
+			if (accelOn) _paceFlagOn++;
+			if (accelOn && !_paceSprinting) _paceManual++;
+		}
 		var cruise = _drain.Cruise(_lastCruiseDrain);
 		var sprint = _drain.Sprint(_lastSprintDrain);
 		var d = RaceTactics.DecidePace(HpPercent, progress, status, _paceSprinting, cruise, sprint);
@@ -949,8 +956,11 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 		sb.Append($"；實測每 1% 路程耗體力 巡航 {DrainText(_drain.CruiseHp, _drain.CruiseProgress)}、加速 {DrainText(_drain.SprintHp, _drain.SprintProgress)}");
 		sb.Append($"；平均速度 巡航 {SpeedText(0)}、加速 {SpeedText(1)}、體力 0 時 {SpeedText(2)} u/s");
+		sb.Append(_paceFlagFrames > 0
+			? $"；遊戲實際加速 {100 * _paceFlagOn / _paceFlagFrames}%（插件想加速 {100 * _curveHold.Sum() / Math.Max(1, _curveFrames.Sum())}%、玩家自己加速 {_paceManual} 幀）"
+			: "；讀不到遊戲加速旗標，耗量沒有取樣");
 		_lastCruiseDrain = _drain.Cruise(_lastCruiseDrain);
-		_lastSprintDrain = _drain.Sprint(_lastSprintDrain);
+		_lastSprintDrain = Math.Max(_drain.Sprint(_lastSprintDrain), _lastCruiseDrain + RaceTactics.SprintOverCruiseMin);
 		sb.Append($"；下一場起始 巡航 {_lastCruiseDrain:F2}／加速 {_lastSprintDrain:F2}");
 		Log.Info(sb.ToString());
 	}
@@ -1034,6 +1044,7 @@ public sealed class Plugin : IDalamudPlugin {
 		_paceState = -1;
 		_superSprintFromProgress = -1;
 		_drain = default;
+		_paceFlagFrames = _paceFlagOn = _paceManual = 0;
 		Array.Fill(_curveSec, -1f);
 		Array.Clear(_curveHold);
 		Array.Clear(_curveFrames);
@@ -1447,6 +1458,8 @@ public sealed class Plugin : IDalamudPlugin {
 		foreach (var (code, pressedAt) in PressTime) {
 			if (nowTicks - pressedAt <= PRESS_TIME) continue;
 			if (notSpeedHigh && code == Configuration.KC_W) continue;
+			// 送鍵路徑：W 不是插件按著的就不送放開（每幀送放開會把玩家自己按著的 W 蓋掉）；直送路徑的放開只清虛擬鍵。
+			if (code == Configuration.KC_W && !HeldKeys.IsDown(code) && !RaceDirectDrive.Active) continue;
 			if (!canSendKeys && !RaceDirectDrive.IsMoveKey(code)) continue;
 			KeyUp(code);
 		}

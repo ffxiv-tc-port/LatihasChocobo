@@ -53,7 +53,12 @@ internal static class RaceTactics {
 	// 配速：每 1% 路程的體力消耗（放開加速＝巡航、按住加速）。本場量到夠多就用實測（DrainMeter），否則用上一場或下面的預設值。
 	// 預設＝台服實機各場開場 10% 之後的中位數（巡航 1.0～1.3、按住 1.2～1.7）。
 	public const float DefaultCruiseDrain = 1.1f, DefaultSprintDrain = 1.45f;
-	public const float PaceSurplusStart = 4f, PaceLateAll = 80f, PaceEmptyHp = 3f;
+	public const float PaceLateAll = 80f, PaceEmptyHp = 3f;
+	// 撐不到終點時留給巡航的體力比例（剩餘路程 × 巡航耗量 × 此值）；按住中再寬 PaceHysteresis 點才放開。
+	// 實測加速每 1% 路程省的時間遠大於巡航省的（體力 0 時 15 秒／10%、巡航約 11、加速約 9），所以不是「巡航撐到終點才准加速」。
+	public const float PaceReserveFraction = 0.25f, PaceHysteresis = 2f;
+	// 耗量的合理範圍（台服實測巡航 1.0～1.3、加速 1.2～1.7）；實測值落在範圍外＝被污染，不採用。
+	public const float CruiseDrainMin = 0.8f, CruiseDrainMax = 1.6f, SprintDrainMin = 1.0f, SprintDrainMax = 2.2f, SprintOverCruiseMin = 0.1f;
 	// 超級衝刺：體力夠撐到終點（每 1% 路程約耗 SuperSprintHpPerProgress 體力，實測下限）才提早用；否則留到終盤。體力太少開了只撐一兩秒。
 	public const float SuperSprintEarliest = 50f, SuperSprintHpPerProgress = 3f, SuperSprintLate = 80f, SuperSprintMinHp = 5f;
 	// 進賽道後這麼多秒內，本場第一筆超過 StaleProgressMax 的進度當成舊畫面殘留。
@@ -150,7 +155,8 @@ internal static class RaceTactics {
 
 	/// <summary>
 	/// 配速：這一幀要不要按住加速。<paramref name="sprinting"/>＝上一幀的決定（遲滯用）；<paramref name="cruiseDrain"/>／<paramref name="sprintDrain"/>＝每 1% 路程的體力消耗。
-	/// 先保證巡航撐得到終點，多出來的體力才拿去加速；夠全程加速就全開。體力或進度不知道＝Unknown，呼叫端照舊做法。
+	/// 體力夠全程加速就全開；否則加速到只剩「剩餘路程 × 巡航耗量 × <see cref="PaceReserveFraction"/>」為止，之後巡航，終盤（≥80%）全開直到見底。
+	/// 不要求巡航撐得到終點：滿體力連巡航全程都不夠（約 1.1×100），那種規則等於整場不加速。體力或進度不知道＝Unknown，呼叫端照舊做法。
 	/// 刻意不看「超速」：ChocoboPilot 實測躲超速損失的時間比省下的體力多。
 	/// </summary>
 	public static TacticDecision DecidePace(float hp, float progress, RaceStatus status, bool sprinting, float cruiseDrain, float sprintDrain) {
@@ -158,10 +164,12 @@ internal static class RaceTactics {
 		if ((status & (RaceStatus.Tireless | RaceStatus.SuperSprint)) != 0) return new(true, "體力消耗無效或超級衝刺中");
 		if (hp <= PaceEmptyHp) return new(false, "體力見底");
 		var remaining = 100f - progress;
+		sprintDrain = Math.Max(sprintDrain, cruiseDrain + SprintOverCruiseMin);
 		if (hp >= remaining * sprintDrain) return new(true, "體力夠全程加速到終點");
-		if (hp - remaining * cruiseDrain >= (sprinting ? 0f : PaceSurplusStart)) return new(true, "巡航到終點後體力還有剩");
 		if (progress >= PaceLateAll) return new(true, "終盤");
-		return new(false, "保留體力：巡航到終點都不夠");
+		var reserve = PaceReserveFraction * remaining * cruiseDrain;
+		if (hp - reserve >= (sprinting ? -PaceHysteresis : 0f)) return new(true, "體力高於保留量");
+		return new(false, "保留體力：低於保留量");
 	}
 
 	public static TacticDecision DecideItem(int itemId, in RaceSituation s) {
@@ -264,7 +272,8 @@ internal static class RaceTactics {
 }
 
 /// <summary>
-/// 本場實測每 1% 路程的體力消耗，巡航與按住加速分開累計。只算體力有在掉、沒有免耗狀態的區間；
+/// 本場實測每 1% 路程的體力消耗，巡航與加速分開累計；<c>holding</c> 要傳遊戲實際的加速旗標，不是插件的意圖
+/// （玩家自己按 W 時意圖是巡航、實際在加速，會把加速耗量算進巡航）。只算體力有在掉、沒有免耗狀態的區間；
 /// 換模式、回血、讀不到時重設起點（那一段不算）。值型別、不配置。
 /// 開場 <see cref="StartProgress"/>% 內不算：剛起跑速度低、巡航幾乎不掉體力（實機約 0.2），會把巡航耗量估太低而過早加速。
 /// </summary>
@@ -302,9 +311,13 @@ internal struct DrainMeter {
 		_anchorHolding = holding;
 	}
 
-	public readonly float Cruise(float fallback) =>
-		CruiseProgress >= MinSampleProgress ? Math.Clamp(CruiseHp / CruiseProgress, 0.6f, 2f) : fallback;
+	// 樣本不足或實測落在合理範圍外（被污染）＝用 fallback，不夾到邊界硬用。
+	public readonly float Cruise(float fallback) => InRange(CruiseHp, CruiseProgress, RaceTactics.CruiseDrainMin, RaceTactics.CruiseDrainMax, out var v) ? v : fallback;
 
-	public readonly float Sprint(float fallback) =>
-		SprintProgress >= MinSampleProgress ? Math.Clamp(SprintHp / SprintProgress, 0.8f, 3f) : fallback;
+	public readonly float Sprint(float fallback) => InRange(SprintHp, SprintProgress, RaceTactics.SprintDrainMin, RaceTactics.SprintDrainMax, out var v) ? v : fallback;
+
+	private static bool InRange(float hp, float progress, float min, float max, out float v) {
+		v = progress >= MinSampleProgress ? hp / progress : 0f;
+		return progress >= MinSampleProgress && v >= min && v <= max;
+	}
 }

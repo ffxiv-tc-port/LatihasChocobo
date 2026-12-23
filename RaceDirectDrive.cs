@@ -45,6 +45,8 @@ internal static unsafe class RaceDirectDrive {
 	private static bool _modeOk;
 	// 本場統計（賽後一行）：想加速的幀數、其中遊戲加速旗標為開的幀數、跳躍次數。
 	private static int _wantAccelFrames, _accelFlagFrames, _jumps;
+	private static bool _flagAccel, _flagBrake;
+	private static long _flagAt;
 
 	// 掛上了但比賽中遊戲一直沒呼叫 HandleInput＝這場改回送鍵（Plugin 判定、每場重設）。
 	internal static bool Stalled;
@@ -54,6 +56,16 @@ internal static unsafe class RaceDirectDrive {
 	internal static bool CalledWithin(long ms) => Environment.TickCount64 - _lastCall <= ms;
 
 	internal static bool CalledSince(long tickMs) => _lastCall >= tickMs;
+
+	/// <summary>
+	/// 遊戲自己的加速／減速旗標（最近一次 HandleInput 之後讀到的；含玩家自己按的鍵）。
+	/// 給配速取樣用：耗量要依遊戲實際在不在加速分類，不是插件想不想加速。超過 300 毫秒沒更新＝回 false。
+	/// </summary>
+	internal static bool TryGetInputFlags(out bool accelerating, out bool braking) {
+		accelerating = _flagAccel;
+		braking = _flagBrake;
+		return State == InitState.Ready && Environment.TickCount64 - _flagAt <= 300;
+	}
 
 	/// <summary>只試一次。找不到／對不上＝停用並記原因，插件照常（移動照舊送鍵）。</summary>
 	internal static void Init(ISigScanner scanner, IGameInteropProvider interop) {
@@ -260,6 +272,12 @@ internal static unsafe class RaceDirectDrive {
 
 	/// <summary>HandleInput 原函式之後：更新跳躍邊緣與本場統計（旗標只讀）。</summary>
 	internal static void EndInput(nint director) {
+		// 旗標只讀；直送不在開車中（送鍵路徑）時也記，配速取樣要用。位移 b＝加速、b+3＝減速（版面解析已驗連號）。
+		if (_flagBase != 0) {
+			_flagAccel = ((byte*)director)[_flagBase] != 0;
+			_flagBrake = ((byte*)director)[_flagBase + 3] != 0;
+			_flagAt = Environment.TickCount64;
+		}
 		if (!_tracking) return;
 		if (_want[3] && !_prevJump) _jumps++;
 		_prevJump = _want[3];
