@@ -44,4 +44,4 @@
 
 授權：上游未附授權。
 
-「加速／轉向直接送指令」的做法（hook 賽鳥的輸入處理函式、送出賽鳥指令）參考 [PunishXIV/Saucy](https://github.com/PunishXIV/Saucy)（commit `a768182`，BSD-3-Clause 授權）改寫，函式特徵碼取自 [FFXIVClientStructs](https://github.com/aers/FFXIVClientStructs)（MIT 授權）；版權聲明與授權全文見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+「加速／轉向直接送指令」的做法（hook 賽鳥的輸入處理函式，在它查詢按鍵時回答插件的決定，以指令值認出函式版面）參考 [PunishXIV/Saucy](https://github.com/PunishXIV/Saucy)（commit `a768182`，BSD-3-Clause 授權）改寫，函式特徵碼取自 [FFXIVClientStructs](https://github.com/aers/FFXIVClientStructs)（MIT 授權）；版權聲明與授權全文見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

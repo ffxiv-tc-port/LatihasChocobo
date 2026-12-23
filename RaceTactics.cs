@@ -51,7 +51,8 @@ internal static class RaceTactics {
 	public const float BehindRange = 20f, CofferRange = 20f, CofferLateral = 4f;
 	public const float MaxHoldSeconds = 30f, DumpProgress = 95f, ParadigmHoldSeconds = 5f;
 	// 配速：每 1% 路程的體力消耗（放開加速＝巡航、按住加速）。本場量到夠多就用實測（DrainMeter），否則用上一場或下面的預設值。
-	public const float DefaultCruiseDrain = 1.15f, DefaultSprintDrain = 1.5f;
+	// 預設＝台服實機各場開場 10% 之後的中位數（巡航 1.0～1.3、按住 1.2～1.7）。
+	public const float DefaultCruiseDrain = 1.1f, DefaultSprintDrain = 1.45f;
 	public const float PaceSurplusStart = 4f, PaceLateAll = 80f, PaceEmptyHp = 3f;
 	// 超級衝刺：體力夠撐到終點（每 1% 路程約耗 SuperSprintHpPerProgress 體力，實測下限）才提早用；否則留到終盤。體力太少開了只撐一兩秒。
 	public const float SuperSprintEarliest = 50f, SuperSprintHpPerProgress = 3f, SuperSprintLate = 80f, SuperSprintMinHp = 5f;
@@ -125,6 +126,24 @@ internal static class RaceTactics {
 		if (!text.StartsWith(prefix) || text.Length < prefix.Length + 2) return false;
 		return int.TryParse(text[prefix.Length..^1], out pct) && pct is >= 0 and <= 100;
 	}
+
+	/// <summary>
+	/// 結果視窗 RaceChocoboResult 的 AtkValues（台服 7.30，8 列）：[17]＝自己那一列、[18+列]＝名次（0 起算）、
+	/// [26+列]＝名次文字（前三名是空字串、其餘「第N」）、[50+列]＝完賽時間。名次與文字對不上就回 -1（版面變了）。
+	/// <paramref name="intAt"/>／<paramref name="strAt"/> 回 null＝那一格不是該型別。
+	/// </summary>
+	public static int ResultRank(int count, Func<int, int?> intAt, Func<int, string?> strAt, out string? time) {
+		time = null;
+		if (count < ResultTimeBase + ResultRows) return -1;
+		if (intAt(ResultSelfRow) is not { } row || row is < 0 or >= ResultRows) return -1;
+		if (intAt(ResultRankBase + row) is not { } r0 || r0 is < 0 or >= ResultRows) return -1;
+		var text = strAt(ResultRankTextBase + row);
+		if (text == null || text != (r0 < 3 ? "" : $"第{r0 + 1}")) return -1;
+		time = strAt(ResultTimeBase + row);
+		return r0 + 1;
+	}
+
+	public const int ResultRows = 8, ResultSelfRow = 17, ResultRankBase = 18, ResultRankTextBase = 26, ResultTimeBase = 50;
 
 	public static bool AcceptProgressReading(int pct, bool firstThisRace, float secondsSinceRaceEntry) =>
 		!(firstThisRace && secondsSinceRaceEntry < StaleProgressSeconds && pct > StaleProgressMax);
@@ -247,15 +266,16 @@ internal static class RaceTactics {
 /// <summary>
 /// 本場實測每 1% 路程的體力消耗，巡航與按住加速分開累計。只算體力有在掉、沒有免耗狀態的區間；
 /// 換模式、回血、讀不到時重設起點（那一段不算）。值型別、不配置。
+/// 開場 <see cref="StartProgress"/>% 內不算：剛起跑速度低、巡航幾乎不掉體力（實機約 0.2），會把巡航耗量估太低而過早加速。
 /// </summary>
 internal struct DrainMeter {
-	public const float MinSampleProgress = 8f;
+	public const float MinSampleProgress = 8f, StartProgress = 10f;
 	private float _anchorHp, _anchorProgress;
 	private bool _anchored, _anchorHolding;
 	public float CruiseHp, CruiseProgress, SprintHp, SprintProgress;
 
 	public void Feed(float hp, float progress, bool holding, bool free) {
-		if (hp <= 0 || progress < 0 || free) {
+		if (hp <= 0 || progress < StartProgress || free) {
 			_anchored = false;
 			return;
 		}

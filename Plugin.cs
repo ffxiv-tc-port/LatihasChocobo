@@ -65,7 +65,8 @@ public sealed class Plugin : IDalamudPlugin {
 	private static RouteTrack[]? _routeTracks;
 	// 路線轉向的時間基準（開賽時刻）：float 秒數從這裡起算才夠精確。
 	private static long _routeEpochMs;
-	private static string? _resultDump;
+	private static string? _resultDump, _resultTime;
+	private static int _resultRank = -1;
 	private static short _expMaxOnRaceEnter;
 	private static ushort _raceStartTerritory;
 	private static readonly Random _random = new();
@@ -123,6 +124,8 @@ public sealed class Plugin : IDalamudPlugin {
 	private static readonly int[] _hbPendingId = new int[3];
 	private static readonly int[] _hbFailures = new int[3];
 	private static readonly bool[] _hbBroken = new bool[3];
+	// 待確認期間身上出現過封印（道具封印／能力封印）＝這次沒生效不算失敗。
+	private static readonly bool[] _hbSealSeen = new bool[3];
 	private static bool _hbBrokenNoticeShown;
 	private static RaceStatus _raceStatusSeen;
 	private static long _lastBoundaryFix;
@@ -778,6 +781,7 @@ public sealed class Plugin : IDalamudPlugin {
 			if (kind == 0 || _actionStatusEverReady && !_actionStatusDistrust) {
 				_hbPendingAt[kind] = now;
 				_hbPendingId[kind] = id;
+				_hbSealSeen[kind] = false;
 			}
 			return true;
 		}
@@ -791,6 +795,7 @@ public sealed class Plugin : IDalamudPlugin {
 	/// <summary>
 	/// 熱鍵列觸發後 2 秒內要看到生效：道具＝那一格不再是同一個道具；技能＝遊戲能力狀態變成不可用。
 	/// 沒生效就放開冷卻讓它馬上再試；連續 2 次沒生效＝這場那一格改回送鍵（送鍵要前景，背景時這場不再用它）。
+	/// 待確認期間身上出現過封印（道具封印或能力封印）＝這次不算失敗。
 	/// </summary>
 	private static void CheckHotbarEffect(bool direct, long now, bool canSendKeys) {
 		for (var kind = 0; kind < 3; kind++) {
@@ -815,6 +820,10 @@ public sealed class Plugin : IDalamudPlugin {
 				_abilityPressed[kind - 1] = false;
 				if (kind == 1) LastPress2 = 0;
 			}
+			if (_hbSealSeen[kind]) {
+				Log.Information($"[Hotbar] 直接觸發{label}（{id}）後 2 秒沒生效，但期間身上有道具封印或能力封印，不算失敗");
+				continue;
+			}
 			if (++_hbFailures[kind] < 2) {
 				Log.Information($"[Hotbar] 直接觸發{label}（{id}）後 2 秒沒生效，再試一次");
 				continue;
@@ -826,6 +835,16 @@ public sealed class Plugin : IDalamudPlugin {
 				ChatGui.Print($"[LatihasChocobo] 直接觸發熱鍵列的{label}沒有生效，這場{label}改用送鍵；送鍵需要遊戲視窗在前景。");
 			}
 		}
+	}
+
+	private static bool HotbarPending() => _hbPendingAt[0] != 0 || _hbPendingAt[1] != 0 || _hbPendingAt[2] != 0;
+
+	// 道具封印與能力封印都讓三種一起不計：實機看過只有能力封印時道具也沒生效（遊戲是否也擋道具未證實），
+	// 多放過一次的代價只是晚一點才改送鍵。
+	private static void NoteHotbarSeals(RaceStatus status) {
+		if ((status & (RaceStatus.ItemSealed | RaceStatus.Silenced)) == 0) return;
+		for (var kind = 0; kind < 3; kind++)
+			if (_hbPendingAt[kind] != 0) _hbSealSeen[kind] = true;
 	}
 
 	// 回 true＝這一幀道具／技能可以直接觸發熱鍵列。函式或模組拿不到＝退回送鍵並提示；格子還沒出現（開場）不提示。
@@ -882,7 +901,8 @@ public sealed class Plugin : IDalamudPlugin {
 	/// <summary>配速看時機：回傳這一幀要不要按住加速；體力或進度不知道就回 <paramref name="legacyHold"/>（舊做法）。只在狀態切換時記一行。</summary>
 	private static bool TickPace(bool legacyHold, RaceStatus status, float progress) {
 		var free = (status & (RaceStatus.Tireless | RaceStatus.SuperSprint)) != 0;
-		_drain.Feed(HpPercent, progress, _paceSprinting, free);
+		// 失控＝不管按不按都在加速耗體力，那一段不算進巡航／加速耗量。
+		_drain.Feed(HpPercent, progress, _paceSprinting, free || (status & RaceStatus.Frenzied) != 0);
 		var cruise = _drain.Cruise(_lastCruiseDrain);
 		var sprint = _drain.Sprint(_lastSprintDrain);
 		var d = RaceTactics.DecidePace(HpPercent, progress, status, _paceSprinting, cruise, sprint);
@@ -1004,6 +1024,7 @@ public sealed class Plugin : IDalamudPlugin {
 		Array.Clear(_hbPendingAt);
 		Array.Clear(_hbFailures);
 		Array.Clear(_hbBroken);
+		Array.Clear(_hbSealSeen);
 		_hbBrokenNoticeShown = false;
 		_raceStatusSeen = RaceStatus.None;
 		HpPercent = -1;
@@ -1320,6 +1341,7 @@ public sealed class Plugin : IDalamudPlugin {
 
 	private static unsafe void Press(IFramework framework) {
 		_pressSeq++;
+		RaceDirectDrive.Tick();
 		var externalStop = Interlocked.Exchange(ref _pendingExternalStop, null);
 		if (externalStop != null) StopAll(externalStop);
 		if (_manualStartNoticePending && ClientState.IsLoggedIn) ShowManualStartNotice();
@@ -1362,7 +1384,10 @@ public sealed class Plugin : IDalamudPlugin {
 		// End
 		try {
 			var ptr = GameGui.GetAddonByName("RaceChocoboResult", 1).Address;
-			if (ptr != IntPtr.Zero && _resultDump == null) _resultDump = DumpAtkValues((AtkUnitBase*)ptr);
+			if (ptr != IntPtr.Zero && _resultDump == null) {
+				_resultDump = DumpAtkValues((AtkUnitBase*)ptr);
+				_resultRank = ReadResultRank((AtkUnitBase*)ptr, out _resultTime);
+			}
 			if (ptr == IntPtr.Zero) {
 				_resultFirstSeenSeq = 0;
 			} else if (ResultClaimCoversWindow()) {
@@ -1407,7 +1432,8 @@ public sealed class Plugin : IDalamudPlugin {
 		var useSkill2 = skill2Cooldown && (HpPercent > 70 || progressPct > 75) && progressPct > 5;
 		var status = RaceStatus.None;
 		var statusKnown = false;
-		if (smart || Configuration.SmartPacing) status = ReadRaceStatus(player, out statusKnown);
+		if (smart || Configuration.SmartPacing || HotbarPending()) status = ReadRaceStatus(player, out statusKnown);
+		if (statusKnown) NoteHotbarSeals(status);
 		if (smart) useSkill2 = TickTactics(player, progressPct, status, statusKnown, nowTicks, smartItem, useSkill2, direct, canSendKeys);
 		// 不走 TryPress：它對第一次用到的鍵只登記時間、下一幀才按，而這裡有 20 秒冷卻、沒有下一幀。
 		if (useSkill2 && UseRaceSlot(Configuration.KC_2, 1, direct ? RaceHotbar.Ability2Slot : -1, HotbarSlotType.ChocoboRaceAbility, RaceHotbar.Ability2, canSendKeys, nowTicks, out _))
@@ -1592,7 +1618,7 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 	}
 
-	// 診斷用（每場一次）：結果視窗的 AtkValues 整份，字串截短；給下一輪對出名次在哪一格。
+	// 診斷用（每場一次）：結果視窗的 AtkValues 整份，字串截短；名次對不上時記進賽後那一行。
 	private static unsafe string DumpAtkValues(AtkUnitBase* addon) {
 		if (addon->AtkValues == null || addon->AtkValuesCount == 0) return "（沒有 AtkValues）";
 		var n = Math.Min((int)addon->AtkValuesCount, 160);
@@ -1613,6 +1639,27 @@ public sealed class Plugin : IDalamudPlugin {
 		return sb.ToString();
 	}
 
+	private static unsafe int ReadResultRank(AtkUnitBase* addon, out string? time) {
+		time = null;
+		if (addon->AtkValues == null) return -1;
+		var values = (nint)addon->AtkValues;
+		var n = (int)addon->AtkValuesCount;
+		return RaceTactics.ResultRank(n, i => ResultInt(values, n, i), i => ResultString(values, n, i), out time);
+	}
+
+	private static unsafe int? ResultInt(nint values, int n, int i) {
+		if (i < 0 || i >= n) return null;
+		ref var v = ref ((AtkValue*)values)[i];
+		return v.Type == AtkValueType.Int ? v.Int : null;
+	}
+
+	private static unsafe string? ResultString(nint values, int n, int i) {
+		if (i < 0 || i >= n) return null;
+		ref var v = ref ((AtkValue*)values)[i];
+		if (v.Type is not (AtkValueType.String or AtkValueType.ManagedString or AtkValueType.String8)) return null;
+		return v.String.Value == null ? null : v.String.ToString();
+	}
+
 	private static unsafe (short exp, short max) GetCurrentExp() {
 		if (!RaceChocoboManagerAvailable) return (0, 0);
 		var mgr = RaceChocoboManager.Instance();
@@ -1631,6 +1678,7 @@ public sealed class Plugin : IDalamudPlugin {
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
 			_mgpOnRaceEnter = GoldSaucerCoin();
 			_resultDump = null;
+			_resultRank = -1;
 			StartRoute(u);
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
@@ -1660,6 +1708,7 @@ public sealed class Plugin : IDalamudPlugin {
 				if (Configuration.SmartItemSkill && _slotLayoutLogged)
 					Log.Info($"[Tactics] 本場身上出現過的賽鳥狀態：{_raceStatusSeen}；遊戲能力狀態{(_actionStatusDistrust ? "不可信，改用按過沒" : _actionStatusEverReady ? "正常" : "沒回報過可用")}；最後讀到進度 {ProgressText(RaceProgressPct)}");
 				if (Configuration.SmartPacing) LogPaceSummary();
+				RaceDirectDrive.LogRaceSummary();
 				ResetTactics();
 				_raceStartTerritory = 0;
 			}
@@ -1681,9 +1730,12 @@ public sealed class Plugin : IDalamudPlugin {
 			}
 			if (_mgpOnRaceEnter >= 0 || _resultDump != null) {
 				var mgp = GoldSaucerCoin();
-				Log.Info($"[Result] 本場：獲得 MGP {(mgp >= 0 && _mgpOnRaceEnter >= 0 ? (mgp - _mgpOnRaceEnter).ToString() : "?")}、經驗 {(expKnown ? LastRaceExpGain.ToString() : "?")}；結果視窗資料（名次欄位還沒對位，先整份記下）：{_resultDump ?? "沒看到結果視窗"}");
+				// 名次對不上（版面變了）才整份記下結果視窗，給下一輪重新對位。
+				var rank = _resultRank > 0 ? $"名次 第{_resultRank}（{_resultTime ?? "?"}）" : $"名次 ?（結果視窗資料：{_resultDump ?? "沒看到結果視窗"}）";
+				Log.Info($"[Result] 本場：{rank}、獲得 MGP {(mgp >= 0 && _mgpOnRaceEnter >= 0 ? (mgp - _mgpOnRaceEnter).ToString() : "?")}、經驗 {(expKnown ? LastRaceExpGain.ToString() : "?")}");
 				_mgpOnRaceEnter = -1;
 				_resultDump = null;
+				_resultRank = -1;
 			}
 		}
 		if (Configuration.AutoDuty && InAutoDutyTerritory()) {

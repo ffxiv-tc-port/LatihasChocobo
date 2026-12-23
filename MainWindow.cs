@@ -347,7 +347,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					Configuration.Save();
 					EnsureDirectDrive();
 				}
-				TcUi.InfoMarker("加速、轉向與跳躍改由遊戲自己的賽鳥輸入處理直接送出（和按鍵送出的指令相同），不送按鍵，遊戲視窗不在前景也能用；你自己按著方向鍵時以你的操作為準。找不到遊戲函式時改用送鍵並在聊天欄提示一次。關掉＝送鍵（需要遊戲在前景）。");
+				TcUi.InfoMarker("加速、轉向與跳躍改成直接回答遊戲自己的賽鳥輸入處理「有沒有按下」，由遊戲照按鍵時的流程送出指令（衝刺、轉向動畫照常），不送按鍵，遊戲視窗不在前景也能用；你自己按著方向鍵時以你的操作為準。找不到遊戲函式時改用送鍵並在聊天欄提示一次。關掉＝送鍵（需要遊戲在前景）。");
 				if (ImGui.Checkbox("沿內建賽道路線跑", ref Configuration.TrackRoutes)) Configuration.Save();
 				TcUi.InfoMarker("沒有即時要閃的障礙或要撿的道具時，沿三條賽道內建的車道路線轉向：彎道挑到前方 40 米最短的車道（內側），直路維持目前車道；起跑區不轉向。路線取自 Saucy（原作者註明來自 Chocoholic）。下一場開始生效。關掉＝舊做法（用插件自己記錄的賽道記憶）。");
 				if (ImGui.Checkbox("滿級模式", ref Configuration.MaxLevelMode)) Configuration.Save();

@@ -8,9 +8,10 @@ that applies to that material.
 
 - Source: https://github.com/PunishXIV/Saucy
 - Taken from commit: `a7681826b9f0868e4169c5a966344b5a6d41427f` (2026-12-16), file `Saucy/Games/ChocoboRacing/ChocoboRaceDriver.cs`.
-- What was taken: the approach of hooking the race chocobo director's `HandleInput` and sending the
-  race commands through `SendEventCommand`, and the command values (accelerate 10/11, turn left 12/13,
-  turn right 14/15, jump 16). The code was rewritten; `RaceDirectDrive.cs` says so in a header comment
+- What was taken: the approach of hooking the race chocobo director's `HandleInput`, and the command
+  values (accelerate 10/11, turn left 12/13, turn right 14/15, jump 16), which are now used to recognise
+  the layout of `HandleInput` (the plugin answers its input queries instead of sending commands itself).
+  The code was rewritten; `RaceDirectDrive.cs` says so in a header comment
   that points back to this notice.
 - Also taken from commit `27492e230808683fbc104e87e1c5e0b5b1191a57` (2026-12-16; the route files were last
   changed in `6ec2064262e0ec5e49786a93638eb90dcf1c59e5`), files `Saucy/Games/ChocoboRacing/Routes/389_0.json`
