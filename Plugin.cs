@@ -131,6 +131,9 @@ public sealed class Plugin : IDalamudPlugin {
 	private static RaceStatus _raceStatusSeen;
 	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
+	// 這一跳是不是直送（落地時判直送有沒有效）；直送連續沒離地的次數（每場重設）。
+	private static bool _jumpDirect, _jumpNoLiftNoticeShown;
+	private static int _jumpNoLift;
 	private static long _jumpPressTick;
 	private static long _jumpPeakTick;
 	private static float _jumpStartY;
@@ -1088,6 +1091,22 @@ public sealed class Plugin : IDalamudPlugin {
 		Array.Clear(_speedSum);
 		Array.Clear(_speedN);
 		RaceDirectDrive.Stalled = false;
+		RaceDirectDrive.JumpBroken = false;
+		_jumpNoLift = 0;
+	}
+
+	// 直送跳躍落地時呼叫：連續 2 次沒離地＝這場跳躍改用送鍵。聊天欄只在第一次提示（每次載入一次）。
+	private static void NoteDirectJump(bool lifted, bool canSendKeys) {
+		if (lifted) {
+			_jumpNoLift = 0;
+			return;
+		}
+		if (++_jumpNoLift < 2) return;
+		RaceDirectDrive.JumpBroken = true;
+		Log.Information($"[Jump] 直送跳躍連續 2 次沒離地，這場跳躍改用送鍵{(canSendKeys ? "" : "（遊戲在背景，送鍵要等切回前景）")}");
+		if (_jumpNoLiftNoticeShown) return;
+		_jumpNoLiftNoticeShown = true;
+		ChatGui.Print("[LatihasChocobo] 直送的跳躍沒有離地，這場跳躍改用送鍵；送鍵需要遊戲視窗在前景。");
 	}
 
 	/// <summary>
@@ -1528,6 +1547,7 @@ public sealed class Plugin : IDalamudPlugin {
 				}
 				Log.Information($"[Jump] 落地{(jumpTimeout ? "（逾時，Y 沒回到起跳高度）" : "")}：這一跳最高點 {peakTime:F2} 秒、高 {peakHeight:F1}（{(peakTime > 0.1f && peakHeight > 0.5f ? "計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
 				_jumpRecording = false;
+				if (_jumpDirect) NoteDirectJump(peakTime > 0.1f && peakHeight > 0.5f, canSendKeys);
 			}
 		}
 
@@ -1627,11 +1647,15 @@ public sealed class Plugin : IDalamudPlugin {
 				var jumpPos = isBad ? badPos : goodPos;
 				var jumpKey = TrapKey(jumpId, jumpPos);
 				if (_jumpRecording || jumpKey == _jumpKey) break;
+				// 跳躍改用送鍵時（直送掛不上或這場沒效）和送鍵路徑一樣要前景。
+				var jumpDirect = RaceDirectDrive.JumpDirect;
+				if (!jumpDirect && !canSendKeys) break;
 				// 第一次用到的鍵 TryPress 只登記時間不按；跳躍等不起，先登記成「很久以前按過」。
 				PressTime.TryAdd(Configuration.KC_SPACE, 0);
 				if (!TryPress(Configuration.KC_SPACE)) break;
+				_jumpDirect = jumpDirect;
 				var jumpFwd = isBad ? badFwd : goodFwd;
-				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(RaceDirectDrive.Active ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
+				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(jumpDirect ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
 				_jumpKey = jumpKey;
 				_jumpRecording = true;
 				_jumpPressTick = nowTicks;
