@@ -74,8 +74,8 @@ public sealed class Plugin : IDalamudPlugin {
 		[2005024] = "黃寶箱",
 		[2005025] = "藍寶箱",
 		[2005038] = "藍加速",
-		[2005041] = "綠體力",
-		[3597] = "特殊NPC"
+		[2005041] = "綠體力"
+		// 3597（舊標「特殊NPC」）刻意不列：BNpcBase 與障礙怪 3595／3596 同陣營同形，不能確定是好東西。
 	};
 	internal static readonly Dictionary<uint, string> BadObjectType = new() {
 		[2005039] = "紫減速",
@@ -338,7 +338,8 @@ public sealed class Plugin : IDalamudPlugin {
 			// 橫向在判定內直走、改得來才轉、時間不夠就不管；高處的東西在最高點對準時起跳。
 			if (MathF.Abs(lat) <= RaceAvoid.PickHalfWidth && zDiff > 2 && fwd < RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f)) return Direction.FrontUp;
 			var reach = confirmed ? 45f : (Configuration.MaxLevelMode ? 30f : 22f);
-			return RaceAvoid.PickUp(fwd, lat, CurrentSpeed, reach) switch {
+			var locked = _pickLockKey == TrapKey(baseId, targetPos);
+			return RaceAvoid.PickUp(fwd, lat, CurrentSpeed, reach, locked, locked && _pickLockHold) switch {
 				RaceAvoid.Pick.Hold => Direction.Front,
 				RaceAvoid.Pick.Left => Direction.Left,
 				RaceAvoid.Pick.Right => Direction.Right,
@@ -367,7 +368,22 @@ public sealed class Plugin : IDalamudPlugin {
 	private static Direction _trapLatchSide;
 	private static readonly List<(float X, float Z, float R)> _trapBuf = new(16);
 	private static readonly List<(uint Id, Vector3 Pos)> _goodBuf = new(32);
-	private static (uint, int, int, int, string) _avoidLogKey;
+	// 去撿的目標鎖到通過或放棄為止（同 TrapKey）；_pickLockHold＝上一幀對它是直走。
+	private static long _pickLockKey = -1;
+	private static bool _pickLockHold;
+	// 同一個物件同一種決定一場只記一次（舊版只比上一行，兩個物件交錯就每幀一行）。
+	private static readonly HashSet<(uint, long, int, string)> _avoidLogged = new();
+	// 跳過的物件：落地前與同一個物件都不再起跳。
+	private static long _jumpKey = -1;
+
+	/// <summary>進賽道時呼叫：清掉上一場的鎖定、跳躍與 [Avoid] 記錄。</summary>
+	private static void ResetRaceSteering() {
+		_pickLockKey = -1;
+		_pickLockHold = false;
+		_avoidLogged.Clear();
+		_jumpRecording = false;
+		_jumpKey = -1;
+	}
 
 	private static long TrapKey(uint baseId, Vector3 pos) =>
 		baseId == 3596 ? baseId : ((long)baseId << 40) ^ (((long)MathF.Round(pos.X) & 0xFFFFF) << 20) ^ ((long)MathF.Round(pos.Z) & 0xFFFFF);
@@ -378,12 +394,10 @@ public sealed class Plugin : IDalamudPlugin {
 		return false;
 	}
 
-	// kind：0 閃避、1 去撿、2 不撿。同一個物件同一個動作只記一次。
-	private static void LogAvoid(uint id, Vector3 pos, int kind, float fwd, float lat, string action, float clear = 0f) {
-		var mover = id == 3596;
-		var key = (id, mover ? 0 : (int)MathF.Round(pos.X), mover ? 0 : (int)MathF.Round(pos.Z), kind, action);
-		if (key == _avoidLogKey) return;
-		_avoidLogKey = key;
+	// kind：0 閃避、1 去撿、2 不撿。<paramref name="ent"/>＝移動障礙怪的 EntityId（位置不能當身分）。
+	private static void LogAvoid(uint id, Vector3 pos, int kind, float fwd, float lat, string action, float clear = 0f, uint ent = 0) {
+		if (_avoidLogged.Count >= 4096) _avoidLogged.Clear();
+		if (!_avoidLogged.Add((id, id == 3596 ? ent : TrapKey(id, pos), kind, action))) return;
 		var name = RaceAvoid.KindName(id);
 		var v = CurrentSpeed;
 		var need = Math.Max(0f, clear - MathF.Abs(lat));
@@ -439,13 +453,15 @@ public sealed class Plugin : IDalamudPlugin {
 		Log.Warning($"[{tag}] {e}");
 	}
 
-	private static void TryPress(int code, float percent = 1000) {
+	/// <summary>回 true＝這次真的送了按下。</summary>
+	private static bool TryPress(int code, float percent = 1000) {
 		var now = NowTicks();
 		if (!PressTime.ContainsKey(code)) PressTime[code] = now;
-		if (now - PressTime[code] <= PRESS_TIME) return;
+		if (now - PressTime[code] <= PRESS_TIME) return false;
 		PressTime[code] = now;
-		if (!(percent > 100) && !(_random.NextDouble() * 100 < percent)) return;
+		if (!(percent > 100) && !(_random.NextDouble() * 100 < percent)) return false;
 		KeyDown(code);
+		return true;
 	}
 
 	// 送鍵一律走這兩支，HeldKeys 才知道哪些鍵還按著。
@@ -1499,8 +1515,9 @@ public sealed class Plugin : IDalamudPlugin {
 				_jumpPeakY = player.Position.Y;
 				_jumpPeakTick = nowTicks;
 			}
-			// 落地判定：Y 回到起跳點附近且至少過了 0.3s
-			if (nowTicks - _jumpPressTick > 3_000_000L && player.Position.Y <= _jumpStartY + 0.3f) {
+			// 落地判定：Y 回到起跳點附近且至少過了 0.3s；上坡時 Y 回不去，4 秒當落地（記「逾時」）。
+			var jumpTimeout = nowTicks - _jumpPressTick > 40_000_000L;
+			if (nowTicks - _jumpPressTick > 3_000_000L && (player.Position.Y <= _jumpStartY + 0.3f || jumpTimeout)) {
 				var peakTime = (_jumpPeakTick - _jumpPressTick) / 10_000_000f;
 				var peakHeight = _jumpPeakY - _jumpStartY;
 				if (peakTime > 0.1f && peakHeight > 0.5f) {
@@ -1509,7 +1526,7 @@ public sealed class Plugin : IDalamudPlugin {
 					Configuration.JumpPeakHeight = Configuration.JumpPeakHeight * 0.7f + peakHeight * 0.3f;
 					_jumpCalibrationDirty = true;
 				}
-				Log.Information($"[Jump] 落地：這一跳最高點 {peakTime:F2} 秒、高 {peakHeight:F1}（{(peakTime > 0.1f && peakHeight > 0.5f ? "計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
+				Log.Information($"[Jump] 落地{(jumpTimeout ? "（逾時，Y 沒回到起跳高度）" : "")}：這一跳最高點 {peakTime:F2} 秒、高 {peakHeight:F1}（{(peakTime > 0.1f && peakHeight > 0.5f ? "計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
 				_jumpRecording = false;
 			}
 		}
@@ -1528,6 +1545,7 @@ public sealed class Plugin : IDalamudPlugin {
 		uint badId = 0;
 		Vector3 badPos = default;
 		float badFwd = 0, badLat = 0, badClear = 0;
+		uint badEnt = 0;
 		var badDist = float.MaxValue;
 		var guardSide = 0;
 		var guardFwd = float.MaxValue;
@@ -1544,7 +1562,7 @@ public sealed class Plugin : IDalamudPlugin {
 				var side = EvalSide(playerPos, playerRot, baseId, pos, out var f, out var l);
 				var d = Vector3.Distance(playerPos, pos);
 				// 只有實際會產生有效閃避方向的壞物件才搶佔優先權
-				if (d < badDist && side != Direction.InValid) { badDir = side; badId = baseId; badPos = pos; badFwd = f; badLat = l; badClear = clear; badDist = d; }
+				if (d < badDist && side != Direction.InValid) { badDir = side; badId = baseId; badPos = pos; badFwd = f; badLat = l; badClear = clear; badDist = d; badEnt = obj.EntityId; }
 				// 擋路或剛閃開還在旁邊的最近陷阱：路線不可把車拉回它那一側。
 				if (f > 0 && f < RaceAvoid.TriggerMax && MathF.Abs(l) < clear + RaceAvoid.ExitMargin && f < guardFwd) { guardSide = l >= 0 ? 1 : -1; guardFwd = f; }
 			} else if (GoodObjectType.ContainsKey(baseId)) {
@@ -1559,19 +1577,26 @@ public sealed class Plugin : IDalamudPlugin {
 			if (Vector3.Distance(playerPos, obj.Position) < 150f)
 				TrackMemory.RecordOpponentWaypoint(obj.Position, obj.Rotation);
 		}
-		// 好物件：取「前方、改得來、去的路上沒有陷阱」中最近的（舊版取最近的一個，落在背後的箱子會擋住前面的）。
+		// 好物件：取「前方、改得來、去的路上沒有陷阱」中最近的（舊版取最近的一個，落在背後的箱子會擋住前面的）；
+		// 已鎖定的目標還有效就一直選它，通過或放棄才換。
 		var goodDir = Direction.InValid;
 		uint goodId = 0;
 		Vector3 goodPos = default;
 		float goodFwd = 0, goodLat = 0;
 		var goodDist = float.MaxValue;
+		var goodKey = -1L;
 		foreach (var (gid, gpos) in _goodBuf) {
 			var side = EvalSide(playerPos, playerRot, gid, gpos, out var f, out var l);
 			if (side == Direction.InValid) continue;
 			if (TrapNearPath(playerPos, gpos)) { LogAvoid(gid, gpos, 2, f, l, "陷阱在去撿的路上"); continue; }
-			var d = Vector3.Distance(playerPos, gpos);
-			if (d < goodDist) { goodDir = side; goodId = gid; goodPos = gpos; goodFwd = f; goodLat = l; goodDist = d; }
+			var key = TrapKey(gid, gpos);
+			var d = key == _pickLockKey ? -1f : Vector3.Distance(playerPos, gpos);
+			if (d < goodDist) { goodDir = side; goodId = gid; goodPos = gpos; goodFwd = f; goodLat = l; goodDist = d; goodKey = key; }
 		}
+		// 轉向中剛進入直走：放開轉向鍵，不讓按住時間把車頭帶過頭。
+		var enterHold = goodDir == Direction.Front && goodKey == _pickLockKey && !_pickLockHold;
+		_pickLockKey = goodKey;
+		_pickLockHold = goodDir == Direction.Front;
 		var isBad = badDir != Direction.InValid;
 		var dir = isBad ? badDir : goodDir;
 		if (isBad && badDir is Direction.Left or Direction.Right) {
@@ -1579,7 +1604,7 @@ public sealed class Plugin : IDalamudPlugin {
 			_trapLatchSide = badDir;
 			_trapLatchTicks = nowTicks;
 		}
-		if (isBad) LogAvoid(badId, badPos, 0, badFwd, badLat, badDir == Direction.FrontUp ? "起跳" : badDir == Direction.Right ? "往左閃" : "往右閃", badClear);
+		if (isBad) LogAvoid(badId, badPos, 0, badFwd, badLat, badDir == Direction.FrontUp ? "起跳" : badDir == Direction.Right ? "往左閃" : "往右閃", badClear, badEnt);
 		else if (dir != Direction.InValid) LogAvoid(goodId, goodPos, 1, goodFwd, goodLat, dir == Direction.FrontUp ? "起跳" : dir == Direction.Front ? "直走" : dir == Direction.Right ? "往右" : "往左");
 		// 邊界修正：靠牆 5u 內強制向內，冷卻 1s，只取本地段落
 		var boundaryFix = nowTicks - _lastBoundaryFix > 10_000_000L
@@ -1596,24 +1621,33 @@ public sealed class Plugin : IDalamudPlugin {
 				KeyUp(isBad ? Configuration.KC_D : Configuration.KC_A);
 				TryPress(isBad ? Configuration.KC_A : Configuration.KC_D);
 				break;
-			case Direction.FrontUp:
-				if (!_jumpRecording && !PressTime.ContainsKey(Configuration.KC_SPACE)) {
-					var jumpId = isBad ? badId : goodId;
-					var jumpFwd = isBad ? badFwd : goodFwd;
-					var jumpY = (isBad ? badPos.Y : goodPos.Y) - playerPos.Y;
-					Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpY:+0.0;-0.0}、速度 {CurrentSpeed:F1} u/s、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
-					_jumpRecording = true;
-					_jumpPressTick = nowTicks;
-					_jumpPeakTick = nowTicks;
-					_jumpStartY = player.Position.Y;
-					_jumpPeakY = player.Position.Y;
-				}
-				TryPress(Configuration.KC_SPACE);
+			case Direction.FrontUp: {
+				// 起跳條件看「上一跳落地了沒」與物件，不看 PressTime 有沒有 SPACE（PressTime 永不清除）。
+				var jumpId = isBad ? badId : goodId;
+				var jumpPos = isBad ? badPos : goodPos;
+				var jumpKey = TrapKey(jumpId, jumpPos);
+				if (_jumpRecording || jumpKey == _jumpKey) break;
+				// 第一次用到的鍵 TryPress 只登記時間不按；跳躍等不起，先登記成「很久以前按過」。
+				PressTime.TryAdd(Configuration.KC_SPACE, 0);
+				if (!TryPress(Configuration.KC_SPACE)) break;
+				var jumpFwd = isBad ? badFwd : goodFwd;
+				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(RaceDirectDrive.Active ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
+				_jumpKey = jumpKey;
+				_jumpRecording = true;
+				_jumpPressTick = nowTicks;
+				_jumpPeakTick = nowTicks;
+				_jumpStartY = player.Position.Y;
+				_jumpPeakY = player.Position.Y;
 				break;
+			}
 			case Direction.Front:
 			case Direction.InValid:
 			default:
 				// 好物件就在正前方（Front）時不照路線轉，直直撿。
+				if (enterHold) {
+					KeyUp(Configuration.KC_A);
+					KeyUp(Configuration.KC_D);
+				}
 				if (_route.Track != null) {
 					var steer = dir == Direction.Front ? 0 : _route.Decide(playerPos, progressPct, CurrentSpeed, (Environment.TickCount64 - _routeEpochMs) / 1000f, out _);
 					if (steer != 0 && steer == guardSide) steer = 0;
@@ -1748,6 +1782,7 @@ public sealed class Plugin : IDalamudPlugin {
 			_mgpOnRaceEnter = GoldSaucerCoin();
 			_resultDump = null;
 			_resultRank = -1;
+			ResetRaceSteering();
 			StartRoute(u);
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
 			_ = Framework.RunOnTick(() => {
@@ -1799,8 +1834,8 @@ public sealed class Plugin : IDalamudPlugin {
 			}
 			if (_mgpOnRaceEnter >= 0 || _resultDump != null) {
 				var mgp = GoldSaucerCoin();
-				// 名次對不上（版面變了）才整份記下結果視窗，給下一輪重新對位。
-				var rank = _resultRank > 0 ? $"名次 第{_resultRank}（{_resultTime ?? "?"}）" : $"名次 ?（結果視窗資料：{_resultDump ?? "沒看到結果視窗"}）";
+				// 自己那一列（[9]）只在兩場最後一名的資料對過：先每場附整份結果視窗，非最後一名的場次對過再拿掉。
+				var rank = _resultRank > 0 ? $"名次 第{_resultRank}（{_resultTime ?? "?"}）；結果視窗資料：{_resultDump}" : $"名次 ?（結果視窗資料：{_resultDump ?? "沒看到結果視窗"}）";
 				Log.Info($"[Result] 本場：{rank}、獲得 MGP {(mgp >= 0 && _mgpOnRaceEnter >= 0 ? (mgp - _mgpOnRaceEnter).ToString() : "?")}、經驗 {(expKnown ? LastRaceExpGain.ToString() : "?")}");
 				_mgpOnRaceEnter = -1;
 				_resultDump = null;

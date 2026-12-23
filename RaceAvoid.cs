@@ -59,16 +59,23 @@ internal static class RaceAvoid {
 		return MathF.Max(lead, MathF.Max(JumpMinLeadMeters, v * JumpMinLeadSec));
 	}
 
-	/// <summary>要不要為好物件（寶箱、增益點）改道：橫向在判定內直走；改得來才轉（時間夠橫移）；否則不管。</summary>
-	public static Pick PickUp(float fwd, float lat, float speed, float reach) {
+	/// <summary>
+	/// 要不要為好物件（寶箱、增益點）改道：橫向在判定內直走；改得來才轉（時間夠橫移）；否則不管。
+	/// <paramref name="locked"/>＝已鎖定的目標：只在反應時間內才放棄（速度讀數逐幀跳動，不再用橫移時間判）；<paramref name="holding"/>＝上一幀在直走：
+	/// 放寬 <see cref="HoldSlack"/> 才改回轉向（遠處車頭微晃就讓橫向正負翻轉，舊版 0.3 秒內左→直→右）。
+	/// </summary>
+	public static Pick PickUp(float fwd, float lat, float speed, float reach, bool locked = false, bool holding = false) {
 		if (fwd <= 0f || fwd > reach) return Pick.Ignore;
 		var a = MathF.Abs(lat);
-		if (a <= PickHalfWidth) return Pick.Hold;
+		if (a <= PickHalfWidth + (holding ? HoldSlack(fwd) : 0f)) return Pick.Hold;
 		if (a > MaxDetour) return Pick.Ignore;
 		var avail = fwd / MathF.Max(speed, MinSpeed) - ReactSec;
-		if (avail < ShiftSeconds(speed, a - PickHalfWidth)) return Pick.Ignore;
+		if (avail < (locked ? 0f : ShiftSeconds(speed, a - PickHalfWidth))) return Pick.Ignore;
 		return lat > 0f ? Pick.Right : Pick.Left;
 	}
+
+	/// <summary>直走中的橫向放寬量：約等於車頭偏 4.5° 在該距離造成的橫向，夾 0.5～3 米（越近越嚴）。</summary>
+	public static float HoldSlack(float fwd) => Math.Clamp(fwd * 0.08f, 0.5f, 3f);
 
 	/// <summary>點 (px,pz) 到線段 (ax,az)-(bx,bz) 的距離（水平面）。</summary>
 	public static float SegmentDistance(float ax, float az, float bx, float bz, float px, float pz) {
@@ -85,7 +92,7 @@ internal static class RaceAvoid {
 	public static bool PathBlocked(float px, float pz, float bx, float bz, float tx, float tz, float clearance) =>
 		SegmentDistance(px, pz, bx, bz, tx, tz) < clearance + 0.5f;
 
-	/// <summary>寶箱類（掉道具）：持有要留著的道具時撿到的會被吞掉，不為它改道。其他好物件（加速、體力、特殊）一律撿。</summary>
+	/// <summary>寶箱類（掉道具）：持有要留著的道具時撿到的會被吞掉，不為它改道。其他好物件（加速、體力）一律撿。</summary>
 	public static bool WantsDetour(uint baseId, int heldItemId) =>
 		baseId is not (2005024 or 2005025) || heldItemId <= 0 || !RaceTactics.IsKeeper(heldItemId);
 

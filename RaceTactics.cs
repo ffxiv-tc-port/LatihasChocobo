@@ -133,8 +133,9 @@ internal static class RaceTactics {
 	}
 
 	/// <summary>
-	/// 結果視窗 RaceChocoboResult 的 AtkValues（台服 7.30，8 列）：[17]＝自己那一列、[18+列]＝名次（0 起算）、
-	/// [26+列]＝名次文字（前三名是空字串、其餘「第N」）、[50+列]＝完賽時間。名次與文字對不上就回 -1（版面變了）。
+	/// 結果視窗 RaceChocoboResult 的 AtkValues（台服 7.30，8 列）：[9]＝自己那一列、[10+名次]＝該名次是哪一列、[18+列]＝名次（0 起算）、
+	/// [26+列]＝名次文字（前三名是空字串、其餘「第N」）、[50+列]＝完賽時間。[17] 是最後一名那一列（不是自己）。
+	/// 名次、文字、名次→列三者對不上就回 -1（版面變了）。
 	/// <paramref name="intAt"/>／<paramref name="strAt"/> 回 null＝那一格不是該型別。
 	/// </summary>
 	public static int ResultRank(int count, Func<int, int?> intAt, Func<int, string?> strAt, out string? time) {
@@ -144,11 +145,12 @@ internal static class RaceTactics {
 		if (intAt(ResultRankBase + row) is not { } r0 || r0 is < 0 or >= ResultRows) return -1;
 		var text = strAt(ResultRankTextBase + row);
 		if (text == null || text != (r0 < 3 ? "" : $"第{r0 + 1}")) return -1;
+		if (intAt(ResultOrderBase + r0) != row) return -1;
 		time = strAt(ResultTimeBase + row);
 		return r0 + 1;
 	}
 
-	public const int ResultRows = 8, ResultSelfRow = 17, ResultRankBase = 18, ResultRankTextBase = 26, ResultTimeBase = 50;
+	public const int ResultRows = 8, ResultSelfRow = 9, ResultOrderBase = 10, ResultRankBase = 18, ResultRankTextBase = 26, ResultTimeBase = 50;
 
 	public static bool AcceptProgressReading(int pct, bool firstThisRace, float secondsSinceRaceEntry) =>
 		!(firstThisRace && secondsSinceRaceEntry < StaleProgressSeconds && pct > StaleProgressMax);
