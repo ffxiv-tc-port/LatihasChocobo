@@ -310,68 +310,89 @@ public sealed class Plugin : IDalamudPlugin {
 	private static extern bool SetForegroundWindow(IntPtr hWnd);
 
 	// player 由呼叫端傳入這一幀已經驗過的 LocalPlayer。
-	public static Direction GetTargetSide(IGameObject player, IGameObject target) {
-		if (!BadObjectType.ContainsKey(target.BaseId) && !GoodObjectType.ContainsKey(target.BaseId)) return Direction.InValid;
-		var playerPos = player.Position;
-		var targetPos = target.Position;
-		var rotation = player.Rotation;
-		var distance = Vector3.Distance(playerPos, targetPos);
+	public static Direction GetTargetSide(IGameObject player, IGameObject target) =>
+		EvalSide(player.Position, player.Rotation, target.BaseId, target.Position, out _, out _);
+
+	/// <summary>
+	/// 壞物件：回物件在哪一側（呼叫端往反方向閃）或 FrontUp（起跳）；好物件：回要往哪側轉、Front（直走去撿）或 FrontUp。
+	/// <paramref name="fwd"/>／<paramref name="lat"/>＝物件在車頭前方的距離與橫向偏移（右為正），不論結果都會填。規則表見 docs/research/latihaschocobo-tactics-20261222.md。
+	/// </summary>
+	internal static Direction EvalSide(Vector3 playerPos, float rotation, uint baseId, Vector3 targetPos, out float fwd, out float lat) {
+		fwd = lat = 0f;
+		var isBad = BadObjectType.ContainsKey(baseId);
+		if (!isBad && !GoodObjectType.ContainsKey(baseId)) return Direction.InValid;
 		var forwardDir = new Vector2((float)Math.Sin(rotation), (float)Math.Cos(rotation));
 		var toTargetDir = new Vector2(targetPos.X - playerPos.X, targetPos.Z - playerPos.Z);
-		var dotProduct = forwardDir.X * toTargetDir.X + forwardDir.Y * toTargetDir.Y;
-		var crossProduct = forwardDir.X * toTargetDir.Y - forwardDir.Y * toTargetDir.X;
+		fwd = forwardDir.X * toTargetDir.X + forwardDir.Y * toTargetDir.Y;
+		lat = forwardDir.X * toTargetDir.Y - forwardDir.Y * toTargetDir.X;
 		var zDiff = targetPos.Y - playerPos.Y;
-		if (zDiff < -4 || !(dotProduct > 0)) return Direction.InValid;
-		var toTargetNormalized = toTargetDir.LengthSquared() > 0
-			? Vector2.Normalize(toTargetDir)
-			: Vector2.Zero;
-		var cosTheta = Vector2.Dot(forwardDir, toTargetNormalized);
-		cosTheta = Math.Clamp(cosTheta, -1f, 1f);
-		var angleDeg = (float)(Math.Acos(cosTheta) * 180 / Math.PI);
-		var isBadObj = BadObjectType.ContainsKey(target.BaseId);
-		var confirmed = isBadObj && TrackMemory.IsConfirmed(ClientState.TerritoryType, target.BaseId, target.Position);
-		// 速度自適應距離：目標在 ~0.75 秒到達範圍內反應，確認物件允許稍遠
-		var speedReach = CurrentSpeed > 1f ? CurrentSpeed * 0.75f : 0f;
-		var badBase = confirmed ? (Configuration.MaxLevelMode ? 26f : 20f) : (Configuration.MaxLevelMode ? 20f : 15f);
-		var badMaxDist = Math.Clamp(MathF.Max(speedReach, badBase), 10f, 32f);
-		// 紅紫陷阱：紅色正前方時跳躍，其他依實際位置向反方向閃
-		if (target.BaseId is 2005039 or 2005040) {
-			if (distance > badMaxDist) return Direction.InValid;
-			if (target.BaseId == 2005040) {
-				// 依速度和高低差預判起跳時機
-				var baseJumpDist = Configuration.MaxLevelMode ? 20f : 14f;
-				var jumpLeadDist = baseJumpDist;
-				if (CurrentSpeed > 1f && Configuration.JumpPeakTime > 0f) {
-					// 陷阱在坡上（yDiff > 0）：需要更早起跳，因為最高點有效高度被坡度消耗
-					var yDiff = targetPos.Y - playerPos.Y;
-					var slopeFactor = Configuration.JumpPeakHeight > 0.1f
-						? Math.Clamp(yDiff / Configuration.JumpPeakHeight, -0.5f, 1f)
-						: 0f;
-					jumpLeadDist = Math.Max(baseJumpDist, CurrentSpeed * Configuration.JumpPeakTime * (1f + slopeFactor));
-				}
-				if (distance < jumpLeadDist) {
-					var jumpAngle = confirmed ? 40f : 25f;
-					if (angleDeg < jumpAngle) return Direction.FrontUp;
-				}
-			}
-			return crossProduct > 0 ? Direction.Right : Direction.Left;
+		if (zDiff < -4 || !(fwd > 0)) return Direction.InValid;
+		var distance = Vector3.Distance(playerPos, targetPos);
+		var angleDeg = 0f;
+		if (toTargetDir.LengthSquared() > 0) {
+			var cosTheta = Math.Clamp(Vector2.Dot(forwardDir, Vector2.Normalize(toTargetDir)), -1f, 1f);
+			angleDeg = (float)(Math.Acos(cosTheta) * 180 / Math.PI);
 		}
-		if (!isBadObj && distance < (Configuration.MaxLevelMode ? 20 : 14) && angleDeg < 20)
-			return zDiff > 2 ? Direction.FrontUp : Direction.Front;
-		if (!isBadObj && distance < (Configuration.MaxLevelMode ? 30 : 22) && angleDeg < 15)
-			return Direction.Front;
-		// 好物件幾乎正前方：自然會拿到，不轉向
-		if (!isBadObj && angleDeg < 22) return Direction.InValid;
-		// 好物件偏側：確認物件擴大轉向距離，未確認維持原有距離
-		if (!isBadObj) {
-			var confirmedGood = TrackMemory.IsConfirmed(ClientState.TerritoryType, target.BaseId, target.Position);
-			var goodSteerDist = confirmedGood ? 45f : (Configuration.MaxLevelMode ? 30f : 22f);
-			if (distance > goodSteerDist) return Direction.InValid;
-			return crossProduct > 0 ? Direction.Right : Direction.Left;
+		var confirmed = TrackMemory.IsConfirmed(ClientState.TerritoryType, baseId, targetPos);
+		if (!isBad) {
+			// 橫向在判定內直走、改得來才轉、時間不夠就不管；高處的東西在最高點對準時起跳。
+			if (MathF.Abs(lat) <= RaceAvoid.PickHalfWidth && zDiff > 2 && fwd < RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f)) return Direction.FrontUp;
+			var reach = confirmed ? 45f : (Configuration.MaxLevelMode ? 30f : 22f);
+			return RaceAvoid.PickUp(fwd, lat, CurrentSpeed, reach) switch {
+				RaceAvoid.Pick.Hold => Direction.Front,
+				RaceAvoid.Pick.Left => Direction.Left,
+				RaceAvoid.Pick.Right => Direction.Right,
+				_ => Direction.InValid,
+			};
 		}
-		// 壞物件（怪物）距離過濾
-		if (distance > badMaxDist) return Direction.InValid;
-		return crossProduct > 0 ? Direction.Right : Direction.Left;
+		var clearance = RaceAvoid.Clearance(baseId);
+		var latched = _trapLatchKey == TrapKey(baseId, targetPos) && NowTicks() - _trapLatchTicks < 15_000_000L;
+		var offset = MathF.Abs(lat);
+		// 離車頭線夠遠就不是擋路的陷阱（舊版只看前方距離，連旁邊的也閃，把路線上的寶箱讓掉）；閃的途中多給 ExitMargin 才放手。
+		if (offset >= clearance + (latched ? RaceAvoid.ExitMargin : 0f)) return Direction.InValid;
+		var floor = confirmed ? (Configuration.MaxLevelMode ? 26f : 20f) : (Configuration.MaxLevelMode ? 20f : 15f);
+		if (distance > RaceAvoid.TrapTrigger(CurrentSpeed, MathF.Max(0f, clearance - offset), floor)) return Direction.InValid;
+		if (baseId == 2005040) {
+			// 陷阱在坡上（yDiff > 0）：需要更早起跳，因為最高點有效高度被坡度消耗
+			var slopeFactor = Configuration.JumpPeakHeight > 0.1f ? Math.Clamp(zDiff / Configuration.JumpPeakHeight, -0.5f, 1f) : 0f;
+			if (distance < RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, slopeFactor) && angleDeg < (confirmed ? 40f : 25f))
+				return Direction.FrontUp;
+		}
+		if (latched) return _trapLatchSide;
+		return lat >= 0f ? Direction.Right : Direction.Left;
+	}
+
+	// 閃避中的陷阱（鍵＝種類＋四捨五入的位置；移動怪只認種類）與當時選的側，1.5 秒內沿用，免得物件正前方時左右抖動。
+	private static long _trapLatchKey = -1, _trapLatchTicks;
+	private static Direction _trapLatchSide;
+	private static readonly List<(float X, float Z, float R)> _trapBuf = new(16);
+	private static readonly List<(uint Id, Vector3 Pos)> _goodBuf = new(32);
+	private static (uint, int, int, int, string) _avoidLogKey;
+
+	private static long TrapKey(uint baseId, Vector3 pos) =>
+		baseId == 3596 ? baseId : ((long)baseId << 40) ^ (((long)MathF.Round(pos.X) & 0xFFFFF) << 20) ^ ((long)MathF.Round(pos.Z) & 0xFFFFF);
+
+	private static bool TrapNearPath(Vector3 from, Vector3 to) {
+		foreach (var (x, z, r) in _trapBuf)
+			if (RaceAvoid.PathBlocked(from.X, from.Z, to.X, to.Z, x, z, r)) return true;
+		return false;
+	}
+
+	// kind：0 閃避、1 去撿、2 不撿。同一個物件同一個動作只記一次。
+	private static void LogAvoid(uint id, Vector3 pos, int kind, float fwd, float lat, string action, float clear = 0f) {
+		var mover = id == 3596;
+		var key = (id, mover ? 0 : (int)MathF.Round(pos.X), mover ? 0 : (int)MathF.Round(pos.Z), kind, action);
+		if (key == _avoidLogKey) return;
+		_avoidLogKey = key;
+		var name = RaceAvoid.KindName(id);
+		var v = CurrentSpeed;
+		var need = Math.Max(0f, clear - MathF.Abs(lat));
+		if (kind == 0)
+			Log.Information($"[Avoid] 閃避{name}（{action}）：前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米（判定 {clear:F1}）、速度 {v:F1} u/s、橫移所需 {need:F1} 米、觸發距離 {RaceAvoid.TrapTrigger(v, need, 0f):F1} 米");
+		else if (kind == 1)
+			Log.Information($"[Avoid] 改道去撿{name}（{action}）：前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米、速度 {v:F1} u/s、橫移 {Math.Max(0f, MathF.Abs(lat) - RaceAvoid.PickHalfWidth):F1} 米");
+		else
+			Log.Information($"[Avoid] 不撿{name}：{action}（前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米、速度 {v:F1} u/s）");
 	}
 
 	internal static IGameObject[] GetEventObjects() {
@@ -1488,6 +1509,7 @@ public sealed class Plugin : IDalamudPlugin {
 					Configuration.JumpPeakHeight = Configuration.JumpPeakHeight * 0.7f + peakHeight * 0.3f;
 					_jumpCalibrationDirty = true;
 				}
+				Log.Information($"[Jump] 落地：這一跳最高點 {peakTime:F2} 秒、高 {peakHeight:F1}（{(peakTime > 0.1f && peakHeight > 0.5f ? "計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
 				_jumpRecording = false;
 			}
 		}
@@ -1500,36 +1522,65 @@ public sealed class Plugin : IDalamudPlugin {
 			return;
 		}
 
-		IGameObject? badTarget = null, goodTarget = null;
+		var playerPos = player.Position;
+		var playerRot = player.Rotation;
+		var badDir = Direction.InValid;
+		uint badId = 0;
+		Vector3 badPos = default;
+		float badFwd = 0, badLat = 0, badClear = 0;
 		var badDist = float.MaxValue;
-		var goodDist = float.MaxValue;
+		var guardSide = 0;
+		var guardFwd = float.MaxValue;
+		_trapBuf.Clear();
+		_goodBuf.Clear();
 		foreach (var obj in ObjectTable) {
 			if (obj.ObjectKind != ObjectKind.EventObj && obj.ObjectKind != ObjectKind.BattleNpc) continue;
-			var d = Vector3.Distance(player.Position, obj.Position);
-			if (BadObjectType.ContainsKey(obj.BaseId)) {
-				TrackMemory.RecordObject(obj.BaseId, obj.Position);
+			var baseId = obj.BaseId;
+			if (BadObjectType.ContainsKey(baseId)) {
+				var pos = obj.Position;
+				TrackMemory.RecordObject(baseId, pos);
+				var clear = RaceAvoid.Clearance(baseId);
+				_trapBuf.Add((pos.X, pos.Z, clear));
+				var side = EvalSide(playerPos, playerRot, baseId, pos, out var f, out var l);
+				var d = Vector3.Distance(playerPos, pos);
 				// 只有實際會產生有效閃避方向的壞物件才搶佔優先權
-				if (d < badDist && GetTargetSide(player, obj) != Direction.InValid) { badTarget = obj; badDist = d; }
-			} else if (GoodObjectType.ContainsKey(obj.BaseId)) {
-				TrackMemory.RecordObject(obj.BaseId, obj.Position);
-				if (d < goodDist) { goodTarget = obj; goodDist = d; }
+				if (d < badDist && side != Direction.InValid) { badDir = side; badId = baseId; badPos = pos; badFwd = f; badLat = l; badClear = clear; badDist = d; }
+				// 擋路或剛閃開還在旁邊的最近陷阱：路線不可把車拉回它那一側。
+				if (f > 0 && f < RaceAvoid.TriggerMax && MathF.Abs(l) < clear + RaceAvoid.ExitMargin && f < guardFwd) { guardSide = l >= 0 ? 1 : -1; guardFwd = f; }
+			} else if (GoodObjectType.ContainsKey(baseId)) {
+				var pos = obj.Position;
+				TrackMemory.RecordObject(baseId, pos);
+				if (_goodBuf.Count < 32 && RaceAvoid.WantsDetour(baseId, _heldItemId)) _goodBuf.Add((baseId, pos));
 			}
 		}
-		TrackMemory.RecordWaypoint(player.Position, player.Rotation);
+		TrackMemory.RecordWaypoint(playerPos, playerRot);
 		foreach (var obj in ObjectTable) {
 			if (obj.ObjectKind != ObjectKind.BattleNpc || obj.BaseId != 3705) continue;
-			if (Vector3.Distance(player.Position, obj.Position) < 150f)
+			if (Vector3.Distance(playerPos, obj.Position) < 150f)
 				TrackMemory.RecordOpponentWaypoint(obj.Position, obj.Rotation);
 		}
-		var target = badTarget ?? goodTarget;
-		var isBad = target != null && BadObjectType.ContainsKey(target.BaseId);
-		var dir = target != null ? GetTargetSide(player, target) : Direction.InValid;
-		// bad target 方向無效時嘗試好物件
-		if (dir == Direction.InValid && goodTarget != null) {
-			target = goodTarget;
-			isBad = false;
-			dir = GetTargetSide(player, target);
+		// 好物件：取「前方、改得來、去的路上沒有陷阱」中最近的（舊版取最近的一個，落在背後的箱子會擋住前面的）。
+		var goodDir = Direction.InValid;
+		uint goodId = 0;
+		Vector3 goodPos = default;
+		float goodFwd = 0, goodLat = 0;
+		var goodDist = float.MaxValue;
+		foreach (var (gid, gpos) in _goodBuf) {
+			var side = EvalSide(playerPos, playerRot, gid, gpos, out var f, out var l);
+			if (side == Direction.InValid) continue;
+			if (TrapNearPath(playerPos, gpos)) { LogAvoid(gid, gpos, 2, f, l, "陷阱在去撿的路上"); continue; }
+			var d = Vector3.Distance(playerPos, gpos);
+			if (d < goodDist) { goodDir = side; goodId = gid; goodPos = gpos; goodFwd = f; goodLat = l; goodDist = d; }
 		}
+		var isBad = badDir != Direction.InValid;
+		var dir = isBad ? badDir : goodDir;
+		if (isBad && badDir is Direction.Left or Direction.Right) {
+			_trapLatchKey = TrapKey(badId, badPos);
+			_trapLatchSide = badDir;
+			_trapLatchTicks = nowTicks;
+		}
+		if (isBad) LogAvoid(badId, badPos, 0, badFwd, badLat, badDir == Direction.FrontUp ? "起跳" : badDir == Direction.Right ? "往左閃" : "往右閃", badClear);
+		else if (dir != Direction.InValid) LogAvoid(goodId, goodPos, 1, goodFwd, goodLat, dir == Direction.FrontUp ? "起跳" : dir == Direction.Front ? "直走" : dir == Direction.Right ? "往右" : "往左");
 		// 邊界修正：靠牆 5u 內強制向內，冷卻 1s，只取本地段落
 		var boundaryFix = nowTicks - _lastBoundaryFix > 10_000_000L
 			? TrackMemory.GetBoundaryCorrection(ClientState.TerritoryType, player.Position, 5f)
@@ -1547,6 +1598,10 @@ public sealed class Plugin : IDalamudPlugin {
 				break;
 			case Direction.FrontUp:
 				if (!_jumpRecording && !PressTime.ContainsKey(Configuration.KC_SPACE)) {
+					var jumpId = isBad ? badId : goodId;
+					var jumpFwd = isBad ? badFwd : goodFwd;
+					var jumpY = (isBad ? badPos.Y : goodPos.Y) - playerPos.Y;
+					Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpY:+0.0;-0.0}、速度 {CurrentSpeed:F1} u/s、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
 					_jumpRecording = true;
 					_jumpPressTick = nowTicks;
 					_jumpPeakTick = nowTicks;
@@ -1560,7 +1615,8 @@ public sealed class Plugin : IDalamudPlugin {
 			default:
 				// 好物件就在正前方（Front）時不照路線轉，直直撿。
 				if (_route.Track != null) {
-					var steer = dir == Direction.Front ? 0 : _route.Decide(player.Position, progressPct, CurrentSpeed, (Environment.TickCount64 - _routeEpochMs) / 1000f, out _);
+					var steer = dir == Direction.Front ? 0 : _route.Decide(playerPos, progressPct, CurrentSpeed, (Environment.TickCount64 - _routeEpochMs) / 1000f, out _);
+					if (steer != 0 && steer == guardSide) steer = 0;
 					if (steer > 0) {
 						KeyUp(Configuration.KC_A);
 						TryPress(Configuration.KC_D);

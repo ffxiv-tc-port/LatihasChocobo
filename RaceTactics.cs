@@ -184,7 +184,7 @@ internal static class RaceTactics {
 	}
 
 	// 等時機比換一個隨機道具值得的：體力類（等到不溢補／見底才用）、體力互換（等體力比前面低）。
-	private static bool IsKeeper(int itemId) => itemId is 1 or 2 or 10;
+	internal static bool IsKeeper(int itemId) => itemId is 1 or 2 or 10;
 
 	private static bool ItemReady(int itemId, in RaceSituation s, out string reason) {
 		switch (itemId) {

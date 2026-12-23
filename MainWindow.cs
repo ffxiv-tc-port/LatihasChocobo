@@ -373,7 +373,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				var progressStr = (RaceProgressPct < 0 ? "進度：?" : $"進度：{RaceProgressPct:F0}%（剩餘 {RaceRemainingPct}%）")
 					+ (totU > 0 ? $" / 賽道記憶估計：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u" : "");
 				ImGui.Text($"體力：{(HpPercent < 0 ? "?" : $"{HpPercent:F0}")} / {progressStr} / 速度：{CurrentSpeed:F1} u/s");
-			var jumpLead = CurrentSpeed > 1f ? CurrentSpeed * Configuration.JumpPeakTime : Configuration.JumpPeakTime;
+			var jumpLead = RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f);
 			ImGui.TextDisabled($"跳躍：峰值時間 {Configuration.JumpPeakTime:F2}s  峰值高度 {Configuration.JumpPeakHeight:F2}u  預判距離 {jumpLead:F1}u");
 				List<string[]> data = [];
 				foreach (var obj in GetEventObjects()) {
