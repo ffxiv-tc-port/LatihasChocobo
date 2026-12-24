@@ -399,6 +399,16 @@ public sealed class Plugin : IDalamudPlugin {
 	private static readonly HashSet<(uint, long, int, string)> _avoidLogged = new();
 	// 跳過的物件：落地前與同一個物件都不再起跳。
 	private static long _jumpKey = -1;
+	// 起跳後這段時間內不再起跳（多半還在空中）；之後就算弧線還在錄（最長 4 秒逾時）也可以跳下一個。
+	private const long JumpRearmTicks = 12_000_000L;
+	private static long _jumpStartTicks;
+	// 跳後 2 秒的代價診斷（每跳一行 Information）：起跳時速度、之後最低速度、新出現的狀態。_jumpCostUntil＝0 表示沒有在量。
+	private const long JumpCostTicks = 20_000_000L;
+	private static long _jumpCostUntil, _jumpCostStart;
+	private static float _jumpCostSpeed0, _jumpCostMinSpeed;
+	private static string _jumpCostWhat = "";
+	private static readonly uint[] _jumpCostBase = new uint[64], _jumpCostNew = new uint[4];
+	private static int _jumpCostBaseN, _jumpCostNewN;
 
 	/// <summary>進賽道時呼叫：清掉上一場的鎖定、跳躍與 [Avoid] 記錄。</summary>
 	private static void ResetRaceSteering() {
@@ -407,6 +417,73 @@ public sealed class Plugin : IDalamudPlugin {
 		_avoidLogged.Clear();
 		_jumpRecording = false;
 		_jumpKey = -1;
+		_jumpCostUntil = 0;
+	}
+
+	// 一筆跳躍弧線結束（落地、沒離地、逾時、被下一跳取代）：真的跳起來才校正，記本場次數與一行 log。
+	private static void FinishJumpRecord() {
+		_jumpRecording = false;
+		var outcome = _jumpArc.Result;
+		var lifted = _jumpArc.Lifted && _jumpArc.PeakSec > 0.1f;
+		if (lifted) {
+			// 指數移動平均，避免單次異常影響
+			Configuration.JumpPeakTime = Configuration.JumpPeakTime * 0.7f + _jumpArc.PeakSec * 0.3f;
+			Configuration.JumpPeakHeight = Configuration.JumpPeakHeight * 0.7f + _jumpArc.PeakHeight * 0.3f;
+			_jumpCalibrationDirty = true;
+		}
+		var mode = _jumpDirect ? 0 : 1;
+		_raceJumps[mode]++;
+		if (lifted) _raceJumpsLifted[mode]++;
+		var what = outcome switch {
+			JumpArc.Outcome.Landed => "落地",
+			JumpArc.Outcome.NoLift => "沒離地（1 秒內沒升高，截止時還在升高最多等到 1.5 秒）",
+			JumpArc.Outcome.Superseded => "下一跳開始，這筆提早結束",
+			_ => "逾時（4 秒 Y 沒回到起跳高度）",
+		};
+		Log.Information($"[Jump] {what}：{(_jumpDirect ? "直送" : "送鍵")}、離地（高出 0.3）{(_jumpArc.LiftSec < 0 ? "-" : $"{_jumpArc.LiftSec:F2} 秒")}、最高點 {_jumpArc.PeakSec:F2} 秒、高 {_jumpArc.PeakHeight:F1}、之後下降 {_jumpArc.Fall:F1}（{(lifted ? "跳起來了，計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
+	}
+
+	private static unsafe void BeginJumpCost(IGameObject player, long now, bool overTrap, uint objId) {
+		if (_jumpCostUntil != 0) LogJumpCost(now);
+		_jumpCostStart = now;
+		_jumpCostUntil = now + JumpCostTicks;
+		_jumpCostSpeed0 = _jumpCostMinSpeed = CurrentSpeed;
+		_jumpCostWhat = $"{(overTrap ? "跳過" : "高處的")}{RaceAvoid.KindName(objId)}";
+		_jumpCostBaseN = _jumpCostNewN = 0;
+		var addr = player.Address;
+		if (addr == nint.Zero) return;
+		foreach (ref readonly var st in ((FFXIVClientStructs.FFXIV.Client.Game.Character.BattleChara*)addr)->StatusManager.Status)
+			if (st.StatusId != 0 && _jumpCostBaseN < _jumpCostBase.Length) _jumpCostBase[_jumpCostBaseN++] = st.StatusId;
+	}
+
+	// 每幀（量測期間）：記最低速度與起跳後才出現的狀態（例如撞到陷阱的眩暈）；到 2 秒記一行。
+	private static unsafe void TickJumpCost(IGameObject player, long now) {
+		if (CurrentSpeed < _jumpCostMinSpeed) _jumpCostMinSpeed = CurrentSpeed;
+		var addr = player.Address;
+		if (addr != nint.Zero) {
+			foreach (ref readonly var st in ((FFXIVClientStructs.FFXIV.Client.Game.Character.BattleChara*)addr)->StatusManager.Status) {
+				var id = st.StatusId;
+				if (id == 0 || Array.IndexOf(_jumpCostBase, id, 0, _jumpCostBaseN) >= 0 || Array.IndexOf(_jumpCostNew, id, 0, _jumpCostNewN) >= 0) continue;
+				if (_jumpCostNewN < _jumpCostNew.Length) _jumpCostNew[_jumpCostNewN++] = id;
+			}
+		}
+		if (now >= _jumpCostUntil) LogJumpCost(now);
+	}
+
+	private static void LogJumpCost(long now) {
+		_jumpCostUntil = 0;
+		var drop = _jumpCostSpeed0 > 0.5f ? (_jumpCostSpeed0 - _jumpCostMinSpeed) / _jumpCostSpeed0 * 100f : 0f;
+		var statuses = "無";
+		if (_jumpCostNewN > 0) {
+			var sb = new System.Text.StringBuilder();
+			for (var i = 0; i < _jumpCostNewN; i++) {
+				var id = _jumpCostNew[i];
+				var name = DataManager.GetExcelSheet<Lumina.Excel.Sheets.Status>().GetRowOrDefault(id)?.Name.ExtractText();
+				sb.Append(i == 0 ? "" : "、").Append(string.IsNullOrEmpty(name) ? "?" : name).Append('（').Append(id).Append('）');
+			}
+			statuses = sb.ToString();
+		}
+		Log.Information($"[Jump] 跳後 {(now - _jumpCostStart) / 10_000_000f:F1} 秒（{_jumpCostWhat}）：速度 {_jumpCostSpeed0:F1} → 最低 {_jumpCostMinSpeed:F1} u/s（跌 {drop:F0}%）、起跳後新出現的狀態：{statuses}");
 	}
 
 	private static long TrapKey(uint baseId, Vector3 pos) =>
@@ -426,11 +503,11 @@ public sealed class Plugin : IDalamudPlugin {
 		var v = CurrentSpeed;
 		var need = Math.Max(0f, clear - MathF.Abs(lat));
 		if (kind == 0)
-			Log.Information($"[Avoid] 閃避{name}（{action}）：前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米（判定 {clear:F1}）、速度 {v:F1} u/s、橫移所需 {need:F1} 米、觸發距離 {RaceAvoid.TrapTrigger(v, need, 0f):F1} 米");
+			Log.Information($"[Avoid] 閃避{name}（{action}）：前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0;0.0} 米（判定 {clear:F1}）、速度 {v:F1} u/s、橫移所需 {need:F1} 米、觸發距離 {RaceAvoid.TrapTrigger(v, need, 0f):F1} 米");
 		else if (kind == 1)
-			Log.Information($"[Avoid] 改道去撿{name}（{action}）：前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米、速度 {v:F1} u/s、橫移 {Math.Max(0f, MathF.Abs(lat) - RaceAvoid.PickHalfWidth):F1} 米");
+			Log.Information($"[Avoid] 改道去撿{name}（{action}）：前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0;0.0} 米、速度 {v:F1} u/s、橫移 {Math.Max(0f, MathF.Abs(lat) - RaceAvoid.PickHalfWidth):F1} 米");
 		else
-			Log.Information($"[Avoid] 不撿{name}：{action}（前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米、速度 {v:F1} u/s）");
+			Log.Information($"[Avoid] 不撿{name}：{action}（前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0;0.0} 米、速度 {v:F1} u/s）");
 	}
 
 	// 填進呼叫端的重用清單（每幀 Draw 呼叫；清單只在當幀使用，不跨幀解參包裝）。
@@ -1554,28 +1631,8 @@ public sealed class Plugin : IDalamudPlugin {
 		_prevPosTick = nowTicks;
 
 		// 跳躍弧線錄製：追蹤按下 SPACE 後的 Y 軌跡（判定規則見 JumpArc），只拿真的跳起來的弧線校正最高點時間與高度。
-		if (_jumpRecording) {
-			var outcome = _jumpArc.Update(nowTicks, player.Position.Y);
-			if (outcome != JumpArc.Outcome.Pending) {
-				var lifted = _jumpArc.Lifted && _jumpArc.PeakSec > 0.1f;
-				if (lifted) {
-					// 指數移動平均，避免單次異常影響
-					Configuration.JumpPeakTime = Configuration.JumpPeakTime * 0.7f + _jumpArc.PeakSec * 0.3f;
-					Configuration.JumpPeakHeight = Configuration.JumpPeakHeight * 0.7f + _jumpArc.PeakHeight * 0.3f;
-					_jumpCalibrationDirty = true;
-				}
-				var mode = _jumpDirect ? 0 : 1;
-				_raceJumps[mode]++;
-				if (lifted) _raceJumpsLifted[mode]++;
-				var what = outcome switch {
-					JumpArc.Outcome.Landed => "落地",
-					JumpArc.Outcome.NoLift => "沒離地（1 秒內沒升高）",
-					_ => "逾時（4 秒 Y 沒回到起跳高度）",
-				};
-				Log.Information($"[Jump] {what}：{(_jumpDirect ? "直送" : "送鍵")}、離地（高出 0.3）{(_jumpArc.LiftSec < 0 ? "-" : $"{_jumpArc.LiftSec:F2} 秒")}、最高點 {_jumpArc.PeakSec:F2} 秒、高 {_jumpArc.PeakHeight:F1}、之後下降 {_jumpArc.Fall:F1}（{(lifted ? "跳起來了，計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
-				_jumpRecording = false;
-			}
-		}
+		if (_jumpRecording && _jumpArc.Update(nowTicks, player.Position.Y) != JumpArc.Outcome.Pending) FinishJumpRecord();
+		if (_jumpCostUntil != 0) TickJumpCost(player, nowTicks);
 
 		// 邊界模式：全靠左或靠右跑，不閃避物件
 		if (Configuration.BoundaryMode && Configuration.BoundaryPhase > 0) {
@@ -1672,16 +1729,24 @@ public sealed class Plugin : IDalamudPlugin {
 				var jumpId = isBad ? badId : goodId;
 				var jumpPos = isBad ? badPos : goodPos;
 				var jumpKey = TrapKey(jumpId, jumpPos);
-				if (_jumpRecording || jumpKey == _jumpKey) break;
+				if (jumpKey == _jumpKey) break;
+				// 弧線還在錄不代表不能跳：只有起跳後 JumpRearmTicks 內（多半還在空中）擋；之後的新跳把舊紀錄結束掉。
+				if (_jumpRecording && nowTicks - _jumpStartTicks < JumpRearmTicks) break;
 				// 直送不可用時跳躍走送鍵，和送鍵路徑一樣要前景。
 				var jumpDirect = RaceDirectDrive.Active;
 				if (!jumpDirect && !canSendKeys) break;
 				// 第一次用到的鍵 TryPress 只登記時間不按；跳躍等不起，先登記成「很久以前按過」。
 				PressTime.TryAdd(Configuration.KC_SPACE, 0);
 				if (!TryPress(Configuration.KC_SPACE)) break;
+				if (_jumpRecording) {
+					_jumpArc.Supersede();
+					FinishJumpRecord();
+				}
 				_jumpDirect = jumpDirect;
+				_jumpStartTicks = nowTicks;
+				BeginJumpCost(player, nowTicks, isBad, jumpId);
 				var jumpFwd = isBad ? badFwd : goodFwd;
-				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(jumpDirect ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
+				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0;0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(jumpDirect ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
 				_jumpKey = jumpKey;
 				_jumpRecording = true;
 				_jumpArc.Begin(nowTicks, player.Position.Y);
