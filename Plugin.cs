@@ -151,6 +151,10 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool _jumpDirect;
 	internal static readonly int[] _raceJumps = new int[2], _raceJumpsLifted = new int[2];
 	private static readonly JumpArc _jumpArc = new();
+	private static readonly JumpGate _jumpGate = new();
+	// 延後起跳中的物件（TrapKey；-1＝沒有）、開始延的時間、最近一次延的原因。
+	private static long _jumpDeferKey = -1, _jumpDeferSince;
+	private static JumpGate.Hold _jumpDeferHold;
 	// 跳躍校正值只改記憶體，離開賽道或卸載時才存檔（賽中不在主執行緒同步寫檔）。
 	private static bool _jumpCalibrationDirty;
 	private static Vector3 _prevPos;
@@ -418,6 +422,18 @@ public sealed class Plugin : IDalamudPlugin {
 		_jumpRecording = false;
 		_jumpKey = -1;
 		_jumpCostUntil = 0;
+		_jumpGate.Reset();
+		_jumpDeferKey = -1;
+	}
+
+	private static string HoldText(JumpGate.Hold hold) => hold == JumpGate.Hold.Airborne
+		? "上一跳還沒落地（空中按跳躍遊戲不起跳）"
+		: "按下時 Y 正在下降（下降中按下的跳躍實機沒離地過）";
+
+	// 延後中的物件不再是起跳對象（通過、改閃、換了別的物件）：記一行等了多久、為什麼延。
+	private static void DropJumpDefer(long now, string why) {
+		Log.Information($"[Jump] 延後起跳後放棄：等了 {(now - _jumpDeferSince) / 10_000_000f:F2} 秒、原因 {HoldText(_jumpDeferHold)}；{why}");
+		_jumpDeferKey = -1;
 	}
 
 	// 一筆跳躍弧線結束（落地、沒離地、逾時、被下一跳取代）：真的跳起來才校正，記本場次數與一行 log。
@@ -1659,6 +1675,7 @@ public sealed class Plugin : IDalamudPlugin {
 
 		// 跳躍弧線錄製：追蹤按下 SPACE 後的 Y 軌跡（判定規則見 JumpArc），只拿真的跳起來的弧線校正最高點時間與高度。
 		if (_jumpRecording && _jumpArc.Update(nowTicks, player.Position.Y) != JumpArc.Outcome.Pending) FinishJumpRecord();
+		_jumpGate.Update(nowTicks, player.Position.Y);
 		if (_jumpCostUntil != 0) TickJumpCost(player, nowTicks);
 
 		// 邊界模式：全靠左或靠右跑，不閃避物件
@@ -1736,6 +1753,8 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 		if (isBad) LogAvoid(badId, badPos, 0, badFwd, badLat, badDir == Direction.FrontUp ? "起跳" : badDir == Direction.Right ? "往左閃" : "往右閃", badClear, badEnt);
 		else if (dir != Direction.InValid) LogAvoid(goodId, goodPos, 1, goodFwd, goodLat, dir == Direction.FrontUp ? "起跳" : dir == Direction.Front ? "直走" : dir == Direction.Right ? "往右" : "往左");
+		if (_jumpDeferKey != -1 && !(dir == Direction.FrontUp && TrapKey(isBad ? badId : goodId, isBad ? badPos : goodPos) == _jumpDeferKey))
+			DropJumpDefer(nowTicks, "物件已不在起跳範圍（通過、改閃或換了別的物件）");
 		// 邊界修正：靠牆 5u 內強制向內，冷卻 1s，只取本地段落
 		var boundaryFix = nowTicks - _lastBoundaryFix > 10_000_000L
 			? TrackMemory.GetBoundaryCorrection(ClientState.TerritoryType, player.Position, 5f)
@@ -1762,9 +1781,24 @@ public sealed class Plugin : IDalamudPlugin {
 				// 直送不可用時跳躍走送鍵，和送鍵路徑一樣要前景。
 				var jumpDirect = RaceDirectDrive.Active;
 				if (!jumpDirect && !canSendKeys) break;
+				// 還在空中或正在下降就延到落地／Y 穩定那一幀再按，不放棄這個物件（規則見 JumpGate）。
+				var hold = _jumpGate.Check();
+				if (hold != JumpGate.Hold.None) {
+					if (_jumpDeferKey != jumpKey) {
+						_jumpDeferKey = jumpKey;
+						_jumpDeferSince = nowTicks;
+					}
+					_jumpDeferHold = hold;
+					if (JumpGate.KeepWaiting(hold, isBad, nowTicks - _jumpDeferSince)) break;
+				}
 				// 第一次用到的鍵 TryPress 只登記時間不按；跳躍等不起，先登記成「很久以前按過」。
 				PressTime.TryAdd(Configuration.KC_SPACE, 0);
 				if (!TryPress(Configuration.KC_SPACE)) break;
+				if (_jumpDeferKey == jumpKey) {
+					Log.Information($"[Jump] 延後起跳 {(nowTicks - _jumpDeferSince) / 10_000_000f:F2} 秒後按下：原因 {HoldText(_jumpDeferHold)}{(hold != JumpGate.Hold.None ? $"；陷阱只因下降最多延 {JumpGate.TrapDescendMaxTicks / 10_000_000f:F1} 秒，照按" : "")}、垂直速度 {_jumpGate.Vy:+0.0;-0.0;0.0} u/s");
+					_jumpDeferKey = -1;
+				}
+				_jumpGate.OnJump(nowTicks, player.Position.Y);
 				if (_jumpRecording) {
 					_jumpArc.Supersede();
 					FinishJumpRecord();
@@ -1773,7 +1807,7 @@ public sealed class Plugin : IDalamudPlugin {
 				_jumpStartTicks = nowTicks;
 				BeginJumpCost(player, nowTicks, isBad, jumpId);
 				var jumpFwd = isBad ? badFwd : goodFwd;
-				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0;0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(jumpDirect ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）");
+				Log.Information($"[Jump] 起跳：{(isBad ? "跳過" : "高處的")}{RaceAvoid.KindName(jumpId)}、前方 {jumpFwd:F1} 米、高低差 {jumpPos.Y - playerPos.Y:+0.0;-0.0;0.0}、速度 {CurrentSpeed:F1} u/s、體力 {(HpPercent < 0 ? "?" : $"{HpPercent:F0}%")}、{(jumpDirect ? "直送" : "送鍵")}、峰值時間 {Configuration.JumpPeakTime:F2} 秒（最高點對準物件的起跳距離 {RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f):F1} 米）、垂直速度 {_jumpGate.Vy:+0.0;-0.0;0.0} u/s");
 				_jumpKey = jumpKey;
 				_jumpRecording = true;
 				_jumpArc.Begin(nowTicks, player.Position.Y);
