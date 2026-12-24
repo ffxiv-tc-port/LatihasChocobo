@@ -237,7 +237,9 @@ public static class TrackMemory {
 
 	public static bool IsConfirmed(ushort territory, uint dataId, Vector3 pos) {
 		if (!_db.TryGetValue(territory, out var d)) return false;
-		return d.Objects.Any(o => o.DataId == dataId && o.SeenCount >= ConfirmCount && Vector3.Distance(o.Position, pos) < ObjMerge);
+		foreach (var o in d.Objects)
+			if (o.DataId == dataId && o.SeenCount >= ConfirmCount && Vector3.Distance(o.Position, pos) < ObjMerge) return true;
+		return false;
 	}
 
 	// 邊界修正：若玩家太靠近左/右邊界，回傳應向哪側修正

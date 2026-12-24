@@ -409,20 +409,27 @@ public sealed class Plugin : IDalamudPlugin {
 			Log.Information($"[Avoid] 不撿{name}：{action}（前方 {fwd:F1} 米、橫向 {lat:+0.0;-0.0} 米、速度 {v:F1} u/s）");
 	}
 
-	internal static IGameObject[] GetEventObjects() {
-		if (ObjectTable.LocalPlayer is null) return [];
-		return ObjectTable.Where(obj =>
-			Vector3.Distance(ObjectTable.LocalPlayer.Position, obj.Position) < 75
-			&& obj.ObjectKind == ObjectKind.EventObj
-		).ToArray();
+	// 填進呼叫端的重用清單（每幀 Draw 呼叫；清單只在當幀使用，不跨幀解參包裝）。
+	internal static List<IGameObject> GetEventObjects(List<IGameObject> into) {
+		into.Clear();
+		var player = ObjectTable.LocalPlayer;
+		if (player is null) return into;
+		var playerPos = player.Position;
+		foreach (var obj in ObjectTable)
+			if (obj.ObjectKind == ObjectKind.EventObj && Vector3.Distance(playerPos, obj.Position) < 75)
+				into.Add(obj);
+		return into;
 	}
 
-	internal static IGameObject[] GetNearbyObjects(float range = 50f) {
-		if (ObjectTable.LocalPlayer is null) return [];
-		return ObjectTable.Where(obj =>
-			obj.ObjectKind != ObjectKind.Player
-			&& Vector3.Distance(ObjectTable.LocalPlayer.Position, obj.Position) < range
-		).ToArray();
+	internal static List<IGameObject> GetNearbyObjects(List<IGameObject> into, float range = 50f) {
+		into.Clear();
+		var player = ObjectTable.LocalPlayer;
+		if (player is null) return into;
+		var playerPos = player.Position;
+		foreach (var obj in ObjectTable)
+			if (obj.ObjectKind != ObjectKind.Player && Vector3.Distance(playerPos, obj.Position) < range)
+				into.Add(obj);
+		return into;
 	}
 
 	// 每幀路徑上的例外記錄節流。

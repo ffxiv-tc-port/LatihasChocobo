@@ -4,6 +4,8 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Interface.Windowing;
 using Dalamud.Utility;
 using FFXIVClientStructs.FFXIV.Client.Game;
@@ -24,6 +26,17 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 
 	private static ushort _mapTerritory = 389;
 
+	// Draw 每幀重用的暫存（只在主執行緒用）：避免每幀 LINQ／陣列／字串配置。
+	private static readonly List<(uint BaseId, Vector3 Position)> _liveBuf = new(64);
+	private static readonly List<IGameObject> _eventBuf = new(64), _nearBuf = new(128);
+	private static float[] _distBuf = new float[256];
+	private static readonly Dictionary<ObjectKind, string> _kindNames = new();
+	private static readonly Dictionary<ulong, (uint BaseId, string Name)> _nameCache = new();
+	private static readonly string[] EventHeader = ["狀態", "X", "Y", "Z", "距離", "DataId", "名稱"];
+	private static readonly string[] TrackObjHeader = ["DataId", "名稱", "次數", "確認"];
+	private static readonly string[] NearHeader = ["種類", "DataId", "距", "X", "Y", "Z", "標記", "名稱"];
+	private static readonly ushort[] Territories = [389, 390, 391];
+
 	private static void DrawRouteMap(ushort territory) {
 		var data = TrackMemory.GetData(territory);
 		var canvasSize = new Vector2(ImGui.GetContentRegionAvail().X, 340);
@@ -39,13 +52,20 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 		}
 
 		var player = ObjectTable.LocalPlayer;
-		var allPts = data.Waypoints.Select(w => (w.X, w.Z))
-			.Concat(data.Objects.Select(o => (o.X, o.Z)));
-		if (player != null && ClientState.TerritoryType == territory)
-			allPts = allPts.Append((player.Position.X, player.Position.Z));
-		var ptList = allPts.ToList();
-		var minX = ptList.Min(p => p.X); var maxX = ptList.Max(p => p.X);
-		var minZ = ptList.Min(p => p.Z); var maxZ = ptList.Max(p => p.Z);
+		var minX = float.MaxValue; var maxX = float.MinValue;
+		var minZ = float.MaxValue; var maxZ = float.MinValue;
+		void Extend(float x, float z) {
+			if (x < minX) minX = x;
+			if (x > maxX) maxX = x;
+			if (z < minZ) minZ = z;
+			if (z > maxZ) maxZ = z;
+		}
+		foreach (var w in data.Waypoints) Extend(w.X, w.Z);
+		foreach (var o in data.Objects) Extend(o.X, o.Z);
+		if (player != null && ClientState.TerritoryType == territory) {
+			var playerPos = player.Position;
+			Extend(playerPos.X, playerPos.Z);
+		}
 
 		const float pad = 16f;
 		// 地圖旋轉 90° 逆時針：Z 軸反轉 → 水平（canvasX），X 軸 → 垂直（canvasY）
@@ -58,7 +78,6 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 		Vector2 W2C(float wx, float wz) => new(offX + (maxZ - wz) * scale, offY + (wx - minX) * scale);
 
 		// ── 賽道路線：使用 TrackMemory 有序路徑快取 ──
-		var confirmedWps = data.Waypoints.Where(w => w.SeenCount >= TrackMemory.ConfirmCount).ToList();
 		var orderedPath = TrackMemory.GetOrderedPath(territory);
 		if (orderedPath.Count >= 2) {
 			var pathCol = ImGui.ColorConvertFloat4ToU32(new Vector4(0.3f, 0.6f, 1f, 0.55f));
@@ -87,27 +106,30 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 			dl.AddLine(W2C(rightBoundary[i].X, rightBoundary[i].Z), W2C(rightBoundary[i+1].X, rightBoundary[i+1].Z), rightCol, 1.5f);
 
 		// ── 未確認路點（暗色小點）──
-		foreach (var w in data.Waypoints.Where(w => w.SeenCount < TrackMemory.ConfirmCount)) {
+		foreach (var w in data.Waypoints) {
+			if (w.SeenCount >= TrackMemory.ConfirmCount) continue;
 			dl.AddCircleFilled(W2C(w.X, w.Z), 1.5f, ImGui.ColorConvertFloat4ToU32(new Vector4(0.3f, 0.3f, 0.3f, 0.5f)));
 		}
 		// ── 確認路點（綠點）──
-		foreach (var w in confirmedWps) {
+		foreach (var w in data.Waypoints) {
+			if (w.SeenCount < TrackMemory.ConfirmCount) continue;
 			dl.AddCircleFilled(W2C(w.X, w.Z), 2.5f, ImGui.ColorConvertFloat4ToU32(new Vector4(0.2f, 0.85f, 0.2f, 0.9f)));
 		}
 
 		// ── 物件（含確認外圈）──
 		// 目前賽道上實際偵測到的物件集合，用於判斷是否需要降亮
-		var liveSet = ClientState.TerritoryType == territory
-			? ObjectTable
-				.Where(obj => (obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventObj
-				            || obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.BattleNpc)
-				           && (BadObjectType.ContainsKey(obj.BaseId) || GoodObjectType.ContainsKey(obj.BaseId)))
-				.Select(obj => (obj.BaseId, obj.Position))
-				.ToList()
-			: [];
+		_liveBuf.Clear();
+		if (ClientState.TerritoryType == territory)
+			foreach (var obj in ObjectTable)
+				if ((obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.EventObj
+				     || obj.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.BattleNpc)
+				    && (BadObjectType.ContainsKey(obj.BaseId) || GoodObjectType.ContainsKey(obj.BaseId)))
+					_liveBuf.Add((obj.BaseId, obj.Position));
 		foreach (var o in data.Objects) {
 			var p = W2C(o.X, o.Z);
-			var isLive = liveSet.Any(l => l.BaseId == o.DataId && Vector3.Distance(l.Position, o.Position) < 8f);
+			var isLive = false;
+			foreach (var l in _liveBuf)
+				if (l.BaseId == o.DataId && Vector3.Distance(l.Position, o.Position) < 8f) { isLive = true; break; }
 			var alpha = isLive ? 1f : 0.3f;
 			Vector4 col4 = BadObjectType.ContainsKey(o.DataId)
 				? new Vector4(1f, 0.25f, 0.25f, alpha)
@@ -157,15 +179,20 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 		dl.AddRect(canvasPos, canvasPos + canvasSize, ImGui.ColorConvertFloat4ToU32(new Vector4(0.25f, 0.25f, 0.25f, 1f)));
 		ImGui.Dummy(canvasSize);
 
-		var minY = path.Min(w => w.Y);
-		var maxY = path.Max(w => w.Y);
+		var minY = float.MaxValue;
+		var maxY = float.MinValue;
+		foreach (var w in path) {
+			if (w.Y < minY) minY = w.Y;
+			if (w.Y > maxY) maxY = w.Y;
+		}
 		var rangeY = Math.Max(maxY - minY, 1f);
 
-		var dists = new float[path.Count];
+		if (_distBuf.Length < path.Count) _distBuf = new float[path.Count];
+		var dists = _distBuf;
 		dists[0] = 0f;
 		for (var i = 1; i < path.Count; i++)
 			dists[i] = dists[i - 1] + Vector3.Distance(path[i - 1].Position, path[i].Position);
-		var totalDist = dists[^1];
+		var totalDist = dists[path.Count - 1];
 		if (totalDist < 1f) return;
 
 		const float pad = 4f;
@@ -177,7 +204,8 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 			dl.AddLine(new Vector2(PX(dists[i]), PY(path[i].Y)), new Vector2(PX(dists[i + 1]), PY(path[i + 1].Y)), lineCol, 1.5f);
 
 		if (data != null) {
-			foreach (var o in data.Objects.Where(o => o.SeenCount >= TrackMemory.ConfirmCount && BadObjectType.ContainsKey(o.DataId))) {
+			foreach (var o in data.Objects) {
+				if (o.SeenCount < TrackMemory.ConfirmCount || !BadObjectType.ContainsKey(o.DataId)) continue;
 				var nearestDist = dists[0];
 			var minD = float.MaxValue;
 				for (var i = 0; i < path.Count; i++) {
@@ -257,20 +285,37 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 		}
 	}
 
-	private static void NewTable(string[] header, List<string[]> data) {
-		if (data.Count == 0) return;
-		if (ImGui.BeginTable("Table", data[0].Length, ImGuiTableFlag)) {
-			foreach (var item in header) ImGui.TableSetupColumn(item, ImGuiTableColumnFlags.WidthStretch);
-			ImGui.TableHeadersRow();
-			foreach (var res in data) {
-				ImGui.TableNextRow();
-				for (var i = 0; i < res.Length; i++) {
-					ImGui.TableSetColumnIndex(i);
-					ImGui.Text(res[i]);
-				}
-			}
-			ImGui.EndTable();
-		}
+	// 只畫表頭；列由呼叫端逐格寫，不先組成字串陣列。回 true 時呼叫端要負責 EndTable。
+	private static bool BeginObjTable(string[] header) {
+		if (!ImGui.BeginTable("Table", header.Length, ImGuiTableFlag)) return false;
+		foreach (var item in header) ImGui.TableSetupColumn(item, ImGuiTableColumnFlags.WidthStretch);
+		ImGui.TableHeadersRow();
+		return true;
+	}
+
+	private static string DirectionName(Direction d) => d switch {
+		Direction.Left => "Left",
+		Direction.Right => "Right",
+		Direction.Front => "Front",
+		Direction.FrontUp => "FrontUp",
+		Direction.InValid => "InValid",
+		_ => d.ToString(),
+	};
+
+	private static string KindName(ObjectKind kind) {
+		if (_kindNames.TryGetValue(kind, out var s)) return s;
+		return _kindNames[kind] = kind.ToString();
+	}
+
+	// 物件名字要解 SeString（每次數百 bytes）；同一個物件名字不會變，以 GameObjectId＋BaseId 為鍵快取。
+	private static string NameOf(IGameObject obj) {
+		var id = obj.GameObjectId;
+		var baseId = obj.BaseId;
+		if (_nameCache.TryGetValue(id, out var c) && c.BaseId == baseId) return c.Name;
+		var name = obj.Name.ToString();
+		if (_nameCache.Count >= 2048) _nameCache.Clear();
+		_nameCache[id] = (baseId, name);
+		return name;
 	}
 
 	[SuppressMessage("ReSharper", "ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator")]
@@ -356,13 +401,16 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				ImGui.TextDisabled($"道具材質：{CanUseItemDebug}");
 				if (Configuration.SmartItemSkill)
 					ImGui.TextDisabled($"看時機：道具 {(SlotItem < 0 ? "?" : SlotItem.ToString())}　技能 2 {(SlotAbility2 > 0 ? SlotAbility2.ToString() : "?")}　技能 3 {(SlotAbility3 > 0 ? SlotAbility3.ToString() : "?")}");
-				if (Configuration.DirectHotbar)
-					ImGui.TextDisabled($"熱鍵列：{RaceHotbar.LastStatus switch {
-						RaceHotbar.ReadStatus.Ok => $"道具格 {RaceHotbar.ItemSlot}（{RaceHotbar.Item}）、技能格 {RaceHotbar.Ability2Slot}（{RaceHotbar.Ability2}）／{RaceHotbar.Ability3Slot}（{RaceHotbar.Ability3}）",
-						RaceHotbar.ReadStatus.NoRaceSlots => "沒有賽鳥格子（比賽中才會有）",
-						RaceHotbar.ReadStatus.NoFunction => "觸發函式找不到，改用送鍵",
-						_ => "?（比賽中才讀）",
-					}}");
+				if (Configuration.DirectHotbar) {
+					if (RaceHotbar.LastStatus == RaceHotbar.ReadStatus.Ok)
+						ImGui.TextDisabled($"熱鍵列：道具格 {RaceHotbar.ItemSlot}（{RaceHotbar.Item}）、技能格 {RaceHotbar.Ability2Slot}（{RaceHotbar.Ability2}）／{RaceHotbar.Ability3Slot}（{RaceHotbar.Ability3}）");
+					else
+						ImGui.TextDisabled($"熱鍵列：{RaceHotbar.LastStatus switch {
+							RaceHotbar.ReadStatus.NoRaceSlots => "沒有賽鳥格子（比賽中才會有）",
+							RaceHotbar.ReadStatus.NoFunction => "觸發函式找不到，改用送鍵",
+							_ => "?（比賽中才讀）",
+						}}");
+				}
 				if (Configuration.DirectMovement)
 					ImGui.TextDisabled($"加速／轉向直送：{RaceDirectDrive.State switch {
 						RaceDirectDrive.InitState.Ready => "已就緒",
@@ -370,27 +418,41 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 						_ => $"不可用，改用送鍵（{RaceDirectDrive.StateDetail}）",
 					}}");
 				var (tPct, remU, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, ObjectTable.LocalPlayer!.Position);
-				var progressStr = (RaceProgressPct < 0 ? "進度：?" : $"進度：{RaceProgressPct:F0}%（剩餘 {RaceRemainingPct}%）")
-					+ (totU > 0 ? $" / 賽道記憶估計：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u" : "");
-				ImGui.Text($"體力：{(HpPercent < 0 ? "?" : $"{HpPercent:F0}")} / {progressStr} / 速度：{CurrentSpeed:F1} u/s");
+				// 分段寫進堆疊緩衝再交給 ImGui，免得每幀組出好幾個暫存字串。
+				Span<char> line = stackalloc char[320];
+				var n = 0;
+				int w;
+				if (HpPercent < 0) line.TryWrite($"體力：?", out w); else line.TryWrite($"體力：{HpPercent:F0}", out w);
+				n += w;
+				line[n..].TryWrite($" / ", out w); n += w;
+				if (RaceProgressPct < 0) line[n..].TryWrite($"進度：?", out w); else line[n..].TryWrite($"進度：{RaceProgressPct:F0}%（剩餘 {RaceRemainingPct}%）", out w);
+				n += w;
+				if (totU > 0) { line[n..].TryWrite($" / 賽道記憶估計：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u", out w); n += w; }
+				line[n..].TryWrite($" / 速度：{CurrentSpeed:F1} u/s", out w); n += w;
+				ImGui.Text(line[..n]);
 			var jumpLead = RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f);
 			ImGui.TextDisabled($"跳躍：峰值時間 {Configuration.JumpPeakTime:F2}s  峰值高度 {Configuration.JumpPeakHeight:F2}u  預判距離 {jumpLead:F1}u");
-				List<string[]> data = [];
-				foreach (var obj in GetEventObjects()) {
-					var name = "UNK";
-					if (BadObjectType.TryGetValue(obj.BaseId, out var v1)) name = v1;
-					if (GoodObjectType.TryGetValue(obj.BaseId, out var v2)) name = v2;
-					data.Add([
-						GetTargetSide(ObjectTable.LocalPlayer!, obj).ToString(),
-						obj.Position.X.ToString(),
-						obj.Position.Y.ToString(),
-						obj.Position.Z.ToString(),
-						((int)Vector3.Distance(ObjectTable.LocalPlayer!.Position, obj.Position)).ToString(),
-						obj.BaseId.ToString(),
-						name
-					]);
+				var events = GetEventObjects(_eventBuf);
+				if (events.Count > 0 && BeginObjTable(EventHeader)) {
+					var self = ObjectTable.LocalPlayer!;
+					var selfPos = self.Position;
+					foreach (var obj in events) {
+						var name = "UNK";
+						if (BadObjectType.TryGetValue(obj.BaseId, out var v1)) name = v1;
+						if (GoodObjectType.TryGetValue(obj.BaseId, out var v2)) name = v2;
+						var side = GetTargetSide(self, obj);
+						var pos = obj.Position;
+						ImGui.TableNextRow();
+						ImGui.TableSetColumnIndex(0); ImGui.Text(DirectionName(side));
+						ImGui.TableSetColumnIndex(1); ImGui.Text($"{pos.X}");
+						ImGui.TableSetColumnIndex(2); ImGui.Text($"{pos.Y}");
+						ImGui.TableSetColumnIndex(3); ImGui.Text($"{pos.Z}");
+						ImGui.TableSetColumnIndex(4); ImGui.Text($"{(int)Vector3.Distance(selfPos, pos)}");
+						ImGui.TableSetColumnIndex(5); ImGui.Text($"{obj.BaseId}");
+						ImGui.TableSetColumnIndex(6); ImGui.Text(name);
+					}
+					ImGui.EndTable();
 				}
-				NewTable(["狀態", "X", "Y", "Z", "距離", "DataId", "名稱"], data);
 			});
 			NewTab("背包", () => {
 				if (ImGui.InputInt("篩選星級(OR)", ref Configuration.CcbMaxStar)) Configuration.Save();
@@ -577,10 +639,10 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				if (cur is 389 or 390 or 391) _mapTerritory = cur;
 				else if (_mapTerritory == 0) _mapTerritory = 390;
 				// 路線圖（在物件資料上方）
-				var territories = new ushort[] { 389, 390, 391 };
+				var territories = Territories;
 				foreach (var t in territories) {
 					if (t != territories[0]) ImGui.SameLine();
-					if (ImGui.RadioButton(t.ToString(), _mapTerritory == t)) _mapTerritory = t;
+					if (ImGui.RadioButton($"{t}", _mapTerritory == t)) _mapTerritory = t;
 				}
 				DrawRouteMap(_mapTerritory);
 				DrawElevationProfile(_mapTerritory);
@@ -630,8 +692,12 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 				foreach (var t in territories) {
 					var data = TrackMemory.GetData(t);
 					if (data == null) { ImGui.TextDisabled($"地圖 {t}：無資料"); continue; }
-					var confirmedObjs = data.Objects.Count(o => o.SeenCount >= TrackMemory.ConfirmCount);
-					var confirmedWps = data.Waypoints.Count(w => w.SeenCount >= TrackMemory.ConfirmCount);
+					var confirmedObjs = 0;
+					foreach (var o in data.Objects)
+						if (o.SeenCount >= TrackMemory.ConfirmCount) confirmedObjs++;
+					var confirmedWps = 0;
+					foreach (var w in data.Waypoints)
+						if (w.SeenCount >= TrackMemory.ConfirmCount) confirmedWps++;
 					var path = TrackMemory.GetOrderedPath(t);
 					var pathLen = 0f;
 					for (var i = 0; i < path.Count - 1; i++)
@@ -639,36 +705,43 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					ImGui.Text($"地圖 {t}：物件 {data.Objects.Count}({confirmedObjs}確認)  路點 {data.Waypoints.Count}({confirmedWps}確認)  路徑 {path.Count}點/{pathLen:F0}u");
 					ImGui.SameLine();
 					if (ImGui.SmallButton($"清除##{t}")) TrackMemory.Clear(t);
-					List<string[]> objData = [];
-					foreach (var o in data.Objects) {
-						var name = "";
-						if (BadObjectType.TryGetValue(o.DataId, out var b)) name = b;
-						else if (GoodObjectType.TryGetValue(o.DataId, out var g)) name = g;
-						objData.Add([o.DataId.ToString(), name, o.SeenCount.ToString(), o.SeenCount >= TrackMemory.ConfirmCount ? "✓" : ""]);
+					if (data.Objects.Count > 0 && BeginObjTable(TrackObjHeader)) {
+						foreach (var o in data.Objects) {
+							var name = "";
+							if (BadObjectType.TryGetValue(o.DataId, out var b)) name = b;
+							else if (GoodObjectType.TryGetValue(o.DataId, out var g)) name = g;
+							ImGui.TableNextRow();
+							ImGui.TableSetColumnIndex(0); ImGui.Text($"{o.DataId}");
+							ImGui.TableSetColumnIndex(1); ImGui.Text(name);
+							ImGui.TableSetColumnIndex(2); ImGui.Text($"{o.SeenCount}");
+							ImGui.TableSetColumnIndex(3); ImGui.Text(o.SeenCount >= TrackMemory.ConfirmCount ? "✓" : "");
+						}
+						ImGui.EndTable();
 					}
-					if (objData.Count > 0) NewTable(["DataId", "名稱", "次數", "確認"], objData);
 				}
 			});
 			NewTab("物件", () => {
 				TcUi.InfoMarker("顯示附近所有物件，用於識別障礙怪物 DataId", sameLine: false);
-				List<string[]> data = [];
-				foreach (var obj in GetNearbyObjects()) {
-					var dist = (int)System.Numerics.Vector3.Distance(ObjectTable.LocalPlayer!.Position, obj.Position);
-					var tag = "";
-					if (GoodObjectType.TryGetValue(obj.BaseId, out var g)) tag = g;
-					else if (BadObjectType.TryGetValue(obj.BaseId, out var b)) tag = b;
-					data.Add([
-						obj.ObjectKind.ToString(),
-						obj.BaseId.ToString(),
-						dist.ToString(),
-						obj.Position.X.ToString("F1"),
-						obj.Position.Y.ToString("F1"),
-						obj.Position.Z.ToString("F1"),
-						tag,
-						obj.Name.ToString()
-					]);
+				var nearby = GetNearbyObjects(_nearBuf);
+				if (nearby.Count > 0 && BeginObjTable(NearHeader)) {
+					var selfPos = ObjectTable.LocalPlayer!.Position;
+					foreach (var obj in nearby) {
+						var pos = obj.Position;
+						var tag = "";
+						if (GoodObjectType.TryGetValue(obj.BaseId, out var g)) tag = g;
+						else if (BadObjectType.TryGetValue(obj.BaseId, out var b)) tag = b;
+						ImGui.TableNextRow();
+						ImGui.TableSetColumnIndex(0); ImGui.Text(KindName(obj.ObjectKind));
+						ImGui.TableSetColumnIndex(1); ImGui.Text($"{obj.BaseId}");
+						ImGui.TableSetColumnIndex(2); ImGui.Text($"{(int)Vector3.Distance(selfPos, pos)}");
+						ImGui.TableSetColumnIndex(3); ImGui.Text($"{pos.X:F1}");
+						ImGui.TableSetColumnIndex(4); ImGui.Text($"{pos.Y:F1}");
+						ImGui.TableSetColumnIndex(5); ImGui.Text($"{pos.Z:F1}");
+						ImGui.TableSetColumnIndex(6); ImGui.Text(tag);
+						ImGui.TableSetColumnIndex(7); ImGui.Text(NameOf(obj));
+					}
+					ImGui.EndTable();
 				}
-				NewTable(["種類", "DataId", "距", "X", "Y", "Z", "標記", "名稱"], data);
 			});
 			ImGui.EndTabBar();
 		}
