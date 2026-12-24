@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using Dalamud.Configuration;
 
 namespace LatihasChocobo;
@@ -28,6 +29,9 @@ public class MConfiguration : IPluginConfiguration {
 	// 沒有即時物件要閃或要撿時，沿內建車道路線（彎道走內側）轉向；關掉＝舊做法（賽道記憶）。
 	public bool TrackRoutes = true;
 	public float SpeedHighW = 5f;
+	// 比賽資訊：本次執行／累計戰績與最近 10 場。舊設定沒有這幾欄＝空白戰績；null 與長度由 Normalize 補。
+	public RaceTally RunTally = new(), TotalTally = new();
+	public List<RaceRecord> RaceHistory = new();
 	public int Version { get; set; }
 	public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 
@@ -39,5 +43,13 @@ public class MConfiguration : IPluginConfiguration {
 		AutoDutyWait = Math.Clamp(AutoDutyWait, MinWaitSeconds, MaxWaitSeconds);
 		RaceStartWait = Math.Clamp(RaceStartWait, MinWaitSeconds, MaxWaitSeconds);
 		PressMs = Math.Clamp(PressMs, MinPressMs, MaxPressMs);
+		RunTally ??= new RaceTally();
+		TotalTally ??= new RaceTally();
+		RunTally.Normalize();
+		TotalTally.Normalize();
+		if (TotalTally.Since <= 0) TotalTally.Since = DateTimeOffset.Now.ToUnixTimeSeconds();
+		RaceHistory ??= new List<RaceRecord>();
+		RaceHistory.RemoveAll(static r => r == null);
+		if (RaceHistory.Count > RaceStats.HistoryMax) RaceHistory.RemoveRange(RaceStats.HistoryMax, RaceHistory.Count - RaceStats.HistoryMax);
 	}
 }

@@ -38,6 +38,8 @@ internal struct RaceSituation {
 	public readonly bool Has(RaceStatus s) => (Status & s) != 0;
 }
 
+internal readonly record struct ResultEntry(int Rank, string? Name, string? Time, float Seconds, bool Self);
+
 internal readonly record struct TacticDecision(bool Use, string Reason, bool Fallback = false) {
 	public static readonly TacticDecision Wait = new(false, "");
 	// 判斷不了（例如讀不到狀態）：呼叫端退回舊做法。
@@ -150,7 +152,80 @@ internal static class RaceTactics {
 		return r0 + 1;
 	}
 
-	public const int ResultRows = 8, ResultSelfRow = 9, ResultOrderBase = 10, ResultRankBase = 18, ResultRankTextBase = 26, ResultTimeBase = 50;
+	public const int ResultRows = 8, ResultSelfRow = 9, ResultOrderBase = 10, ResultRankBase = 18, ResultRankTextBase = 26, ResultNameBase = 42, ResultTimeBase = 50;
+
+	/// <summary>
+	/// 結果視窗 8 列依名次排進 <paramref name="into"/>（[0]＝第一名）：名字在 [42+列]、時間在 [50+列]。
+	/// 名次→列、列→名次任一對不上回 false（版面變了），<paramref name="into"/> 內容作廢。
+	/// </summary>
+	public static bool ResultTable(int count, Func<int, int?> intAt, Func<int, string?> strAt, ResultEntry[] into) {
+		if (count < ResultTimeBase + ResultRows || into.Length < ResultRows) return false;
+		var self = intAt(ResultSelfRow) ?? -1;
+		for (var r = 0; r < ResultRows; r++) {
+			if (intAt(ResultOrderBase + r) is not { } row || row is < 0 or >= ResultRows) return false;
+			if (intAt(ResultRankBase + row) != r) return false;
+			var time = strAt(ResultTimeBase + row);
+			into[r] = new ResultEntry(r + 1, strAt(ResultNameBase + row), time, ParseRaceTime(time), row == self);
+		}
+		return true;
+	}
+
+	/// <summary>
+	/// 自己落後第一名幾秒、與對手完賽時間中位數差幾秒（正＝比中位數慢）。名次受對手強弱影響大，中位數差比較看得出自己跑得好不好。
+	/// 自己、第一名或所有對手的時間讀不到回 false。
+	/// </summary>
+	public static bool ResultGaps(ResultEntry[] table, out float behindFirst, out float vsMedian) {
+		behindFirst = vsMedian = 0;
+		var self = -1f;
+		Span<float> rivals = stackalloc float[ResultRows];
+		var n = 0;
+		foreach (var e in table) {
+			if (e.Self) self = e.Seconds;
+			else if (e.Seconds >= 0 && n < rivals.Length) rivals[n++] = e.Seconds;
+		}
+		if (self < 0 || n == 0 || table.Length == 0 || table[0].Seconds < 0) return false;
+		rivals = rivals[..n];
+		rivals.Sort();
+		var median = n % 2 == 1 ? rivals[n / 2] : (rivals[n / 2 - 1] + rivals[n / 2]) / 2f;
+		behindFirst = self - table[0].Seconds;
+		vsMedian = self - median;
+		return true;
+	}
+
+	/// <summary>完賽時間「分:秒.百分秒」（例 1:47.96）→ 秒；讀不出回 -1。</summary>
+	public static float ParseRaceTime(string? text) {
+		if (string.IsNullOrEmpty(text)) return -1;
+		var colon = text.IndexOf(':');
+		if (colon <= 0) return -1;
+		if (!int.TryParse(text.AsSpan(0, colon), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var min)) return -1;
+		if (!float.TryParse(text.AsSpan(colon + 1), System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out var sec) || sec >= 60) return -1;
+		return min * 60 + sec;
+	}
+
+	/// <summary>道具還沒到時機時在等的條件（<see cref="ItemReady"/> 的理由字串）；空字串＝沒有條件、拿到就用。</summary>
+	public static string ItemWaitFor(int itemId, in RaceSituation s) {
+		ItemReady(itemId, s, out var reason);
+		return reason;
+	}
+
+	/// <summary>
+	/// 主動能力在等的條件（給介面顯示）。契約：文字要與 <see cref="DecideAbility"/> 的門檻一致，改門檻要一起改。
+	/// </summary>
+	public static string AbilityWaitFor(int abilityId) => AbilityType(abilityId) switch {
+		1 => "進度 10% 後、體力 50% 以下或進度 60% 以上",
+		2 => "體力低到補量不溢出",
+		3 => "身上有弱化",
+		4 => "加重",
+		5 => "失控",
+		6 => "進度 35% 以上",
+		7 => "手上沒道具且前方有對手",
+		8 or 9 or 16 => "附近有對手或進度 90% 以上",
+		17 => "手上道具 5 秒以上等不到時機",
+		18 => "前方有對手",
+		19 => "附近有對手",
+		20 => "進度 50% 後體力夠撐到終點，或進度 80% 以上",
+		_ => "被動能力（不用按）",
+	};
 
 	public static bool AcceptProgressReading(int pct, bool firstThisRace, float secondsSinceRaceEntry) =>
 		!(firstThisRace && secondsSinceRaceEntry < StaleProgressSeconds && pct > StaleProgressMax);

@@ -67,6 +67,22 @@ public sealed class Plugin : IDalamudPlugin {
 	private static long _routeEpochMs;
 	private static string? _resultDump, _resultTime;
 	private static int _resultRank = -1;
+	// 結果視窗 [0]＋[4]（兩行「競賽經驗值」）：遊戲的經驗讀不到時才拿來記戰績；-1＝沒讀到。
+	private static int _resultExp = -1;
+	// 比賽資訊面板（主執行緒寫、主執行緒的 Draw 讀）：這場結果視窗抄到的 8 列，離開賽道時才換成「上一場」。
+	private static readonly ResultEntry[] _resultTableStage = new ResultEntry[RaceTactics.ResultRows];
+	private static bool _resultTableStageValid;
+	internal static readonly ResultEntry[] LastResultTable = new ResultEntry[RaceTactics.ResultRows];
+	internal static bool LastResultTableValid, LastResultSeen;
+	internal static ushort LastResultTerritory;
+	internal static RaceRecord? LastResultRecord;
+	// 每進一次賽道加一：面板用來知道換場了（重設對手追蹤）。
+	internal static int RaceSerial;
+	// 面板顯示的「外掛目前判斷」：TickTactics／TickPace 每幀寫；*At＝寫入時刻（Environment.TickCount64），太舊＝這一幀沒在判斷。
+	internal static RaceSituation LastSituation;
+	internal static TacticDecision LastItemDecision, LastPaceDecision;
+	internal static readonly bool[] LastAbilityReady = new bool[2];
+	internal static long LastSituationAt, LastPaceAt;
 	private static short _expMaxOnRaceEnter;
 	private static ushort _raceStartTerritory;
 	private static readonly Random _random = new();
@@ -133,7 +149,7 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool _jumpRecording;
 	// 這一跳是不是直送；本場起跳／離地次數（[0] 直送、[1] 送鍵，賽後一行）。
 	private static bool _jumpDirect;
-	private static readonly int[] _raceJumps = new int[2], _raceJumpsLifted = new int[2];
+	internal static readonly int[] _raceJumps = new int[2], _raceJumpsLifted = new int[2];
 	private static readonly JumpArc _jumpArc = new();
 	// 跳躍校正值只改記憶體，離開賽道或卸載時才存檔（賽中不在主執行緒同步寫檔）。
 	private static bool _jumpCalibrationDirty;
@@ -191,7 +207,7 @@ public sealed class Plugin : IDalamudPlugin {
 			else Configuration.ManualStartNoticeShown = true;
 		}
 		// 重載時人在賽道上只接著記賽道資料，不自動開跑（要按「開始」）。
-		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; TrackMemory.StartRace(); StartRoute(_raceStartTerritory); }
+		if (InRace()) { _raceStartTerritory = ClientState.TerritoryType; RaceSerial++; TrackMemory.StartRace(); StartRoute(_raceStartTerritory); }
 		EnsureDirectDrive();
 		_stopAllProvider = PluginInterface.GetIpcProvider<string, object>(StopAllIpcName);
 		_stopAllProvider.RegisterAction(RequestStopAll);
@@ -239,17 +255,25 @@ public sealed class Plugin : IDalamudPlugin {
 		if (SessionActive) return;
 		SessionActive = true;
 		_hotbarNoticeShown = _directDriveNoticeShown = false;
+		// 「本次」戰績跨重新載入延續，直到按「停止」；停過之後的第一次開始才重算。
+		if (Configuration.RunTally.Ended) {
+			Configuration.RunTally.Reset(DateTimeOffset.Now.ToUnixTimeSeconds());
+			Configuration.Save();
+		}
 		Log.Info($"[Session] 本次執行開始（{why}）");
 	}
 
-	/// <summary>主介面「停止」或取消「啟用」：結束本次執行、作廢排著的延遲開跑／匹配、放開按著的鍵。設定不動。只在主執行緒呼叫。</summary>
+	/// <summary>主介面「停止」或取消「啟用」：結束本次執行、作廢排著的延遲開跑／匹配、放開按著的鍵。設定只動「本次」戰績的結束標記。只在主執行緒呼叫。</summary>
 	internal static void StopSession(string why) {
 		var was = SessionActive;
 		SessionActive = false;
 		DelayTicket.Advance();
 		isRunning = false;
 		ReleaseHeldKeys();
-		if (was) Log.Info($"[Session] 本次執行結束（{why}）");
+		if (!was) return;
+		Configuration.RunTally.Ended = true;
+		Configuration.Save();
+		Log.Info($"[Session] 本次執行結束（{why}）");
 	}
 
 	/// <summary>主介面「開始」：人在賽道上就當場開跑，在循環區域且勾了自動循環就報名。</summary>
@@ -791,6 +815,11 @@ public sealed class Plugin : IDalamudPlugin {
 
 		var item = smartItem ? RaceTactics.DecideItem(SlotItem, s) : TacticDecision.Wait;
 		s.ItemWaiting = s.HoldingItem && !item.Use;
+		LastSituation = s;
+		LastItemDecision = item;
+		LastAbilityReady[0] = ready2;
+		LastAbilityReady[1] = ready3;
+		LastSituationAt = Environment.TickCount64;
 		if (item.Use && Configuration.AutoUseItem && now - _lastItemUse > 20_000_000L
 		    && UseRaceSlot(Configuration.KC_1, 0, direct ? RaceHotbar.ItemSlot : -1, HotbarSlotType.ChocoboRaceItem, SlotItem, canSendKeys, now, out var itemVia)) {
 			_lastItemUse = now;
@@ -957,6 +986,8 @@ public sealed class Plugin : IDalamudPlugin {
 		var cruise = _drain.Cruise(_lastCruiseDrain);
 		var sprint = _drain.Sprint(_lastSprintDrain);
 		var d = RaceTactics.DecidePace(HpPercent, progress, status, _paceSprinting, cruise, sprint);
+		LastPaceDecision = d;
+		LastPaceAt = Environment.TickCount64;
 		if (!d.Fallback) RecordPaceCurve(progress, d.Use, free);
 		var state = d.Fallback ? 2 : d.Use ? 1 : 0;
 		if (state != _paceState) {
@@ -1097,6 +1128,7 @@ public sealed class Plugin : IDalamudPlugin {
 		RaceDirectDrive.Stalled = false;
 		Array.Clear(_raceJumps);
 		Array.Clear(_raceJumpsLifted);
+		LastSituationAt = LastPaceAt = 0;
 	}
 
 	private static void LogJumpSummary() {
@@ -1408,6 +1440,8 @@ public sealed class Plugin : IDalamudPlugin {
 		if (externalStop != null) StopAll(externalStop);
 		if (_manualStartNoticePending && ClientState.IsLoggedIn) ShowManualStartNotice();
 		if (Configuration.Enabled) CheckRankUp();
+		// 結果視窗每場抄一次、只讀不按，不論有沒有在自動操作（手動跑的場次也記進戰績）。
+		if (_resultDump == null && InRace()) CaptureResultWindow();
 		// 賽道外一律不送按鍵，不只靠 isRunning 有沒有被及時清掉。
 		if (!Configuration.Enabled || !SessionActive || !isRunning || !InRace()) {
 			// 不再操作時把還按著的鍵放開（取消啟用、升到 40 級自動停止、離開賽道）。
@@ -1446,10 +1480,6 @@ public sealed class Plugin : IDalamudPlugin {
 		// End
 		try {
 			var ptr = GameGui.GetAddonByName("RaceChocoboResult", 1).Address;
-			if (ptr != IntPtr.Zero && _resultDump == null) {
-				_resultDump = DumpAtkValues((AtkUnitBase*)ptr);
-				_resultRank = ReadResultRank((AtkUnitBase*)ptr, out _resultTime);
-			}
 			if (ptr == IntPtr.Zero) {
 				_resultFirstSeenSeq = 0;
 			} else if (ResultClaimCoversWindow()) {
@@ -1694,22 +1724,32 @@ public sealed class Plugin : IDalamudPlugin {
 		endPress: ;
 	}
 
-	private static bool InRace() => ClientState.TerritoryType is 389 or 390 or 391;
+	internal static bool InRace() => ClientState.TerritoryType is 389 or 390 or 391;
+
+	private static RouteTrack[] RouteTracks() {
+		if (_routeTracks != null) return _routeTracks;
+		try {
+			using var s = typeof(Plugin).Assembly.GetManifestResourceStream("ChocoboRoutes.bin") ?? throw new System.IO.FileNotFoundException("ChocoboRoutes.bin");
+			_routeTracks = RaceRoutes.Parse(s);
+		} catch (Exception e) {
+			_routeTracks = [];
+			Log.Warning(e, "[Route] 內建路線讀取失敗，轉向照舊用賽道記憶、推算名次顯示「?」");
+		}
+		return _routeTracks;
+	}
+
+	/// <summary>比賽資訊面板推算名次用的中間車道；沒有內建路線回 null。只在主執行緒呼叫。</summary>
+	internal static RouteLane? RouteMidLane(ushort territory) {
+		foreach (var t in RouteTracks())
+			if (t.Territory == territory) return t.Lanes[t.Lanes.Length / 2];
+		return null;
+	}
 
 	private static void StartRoute(ushort territory) {
 		_route.Reset(null);
 		_routeEpochMs = Environment.TickCount64;
 		if (!Configuration.TrackRoutes) return;
-		if (_routeTracks == null) {
-			try {
-				using var s = typeof(Plugin).Assembly.GetManifestResourceStream("ChocoboRoutes.bin") ?? throw new System.IO.FileNotFoundException("ChocoboRoutes.bin");
-				_routeTracks = RaceRoutes.Parse(s);
-			} catch (Exception e) {
-				_routeTracks = [];
-				Log.Warning(e, "[Route] 內建路線讀取失敗，轉向照舊用賽道記憶");
-			}
-		}
-		foreach (var t in _routeTracks) {
+		foreach (var t in RouteTracks()) {
 			if (t.Territory != territory) continue;
 			_route.Reset(t);
 			Log.Info($"[Route] 沿內建路線跑：區域 {territory}、{t.Lanes.Length} 條車道");
@@ -1759,6 +1799,30 @@ public sealed class Plugin : IDalamudPlugin {
 		return sb.ToString();
 	}
 
+	private static unsafe void CaptureResultWindow() {
+		try {
+			var ptr = GameGui.GetAddonByName("RaceChocoboResult", 1).Address;
+			if (ptr == IntPtr.Zero) return;
+			var addon = (AtkUnitBase*)ptr;
+			_resultDump = DumpAtkValues(addon);
+			_resultRank = ReadResultRank(addon, out _resultTime);
+			ReadResultTable(addon);
+		} catch (Exception e) {
+			LogThrottled("CaptureResultWindow", e);
+		}
+	}
+
+	// 另開方法：lambda 捕獲的區域變數會讓閉包在所在區塊一進入就配置，放在 CaptureResultWindow 裡＝比賽中每幀配置。
+	private static unsafe void ReadResultTable(AtkUnitBase* addon) {
+		_resultTableStageValid = false;
+		_resultExp = -1;
+		if (addon->AtkValues == null) return;
+		var values = (nint)addon->AtkValues;
+		var n = (int)addon->AtkValuesCount;
+		_resultTableStageValid = RaceTactics.ResultTable(n, i => ResultInt(values, n, i), i => ResultString(values, n, i), _resultTableStage);
+		if (ResultInt(values, n, 0) is { } e0 && ResultInt(values, n, 4) is { } e4 && e0 >= 0 && e4 >= 0) _resultExp = e0 + e4;
+	}
+
 	private static unsafe int ReadResultRank(AtkUnitBase* addon, out string? time) {
 		time = null;
 		if (addon->AtkValues == null) return -1;
@@ -1786,6 +1850,26 @@ public sealed class Plugin : IDalamudPlugin {
 		return (mgr->ExperienceCurrent, mgr->ExperienceMax);
 	}
 
+	// 離開賽道時（主執行緒的 TerritoryChanged）記一場：最近紀錄、累計、本次執行中才計入本次；結果視窗那 8 列換成「上一場」。
+	private static void RecordRace(ushort territory, int exp) {
+		var rec = new RaceRecord {
+			At = DateTimeOffset.Now.ToUnixTimeSeconds(),
+			Territory = territory,
+			Rank = _resultRank,
+			Time = _resultRank > 0 ? _resultTime : null,
+			Exp = exp,
+		};
+		if (_resultTableStageValid) rec.HasGaps = RaceTactics.ResultGaps(_resultTableStage, out rec.BehindFirst, out rec.VsMedian);
+		RaceStats.Record(Configuration.RaceHistory, Configuration.TotalTally, SessionActive ? Configuration.RunTally : null, rec);
+		LastResultSeen = _resultDump != null;
+		LastResultTableValid = _resultTableStageValid;
+		LastResultTerritory = territory;
+		LastResultRecord = rec;
+		if (_resultTableStageValid) Array.Copy(_resultTableStage, LastResultTable, LastResultTable.Length);
+		_resultTableStageValid = false;
+		Configuration.Save();
+	}
+
 	private static void TerritoryChanged(ushort u) {
 		// 換區就作廢所有還在等的延遲動作（延遲開始、延遲匹配、補按參加）。
 		var ticket = DelayTicket.Advance();
@@ -1799,6 +1883,9 @@ public sealed class Plugin : IDalamudPlugin {
 			_mgpOnRaceEnter = GoldSaucerCoin();
 			_resultDump = null;
 			_resultRank = -1;
+			_resultExp = -1;
+			_resultTableStageValid = false;
+			RaceSerial++;
 			ResetRaceSteering();
 			StartRoute(u);
 			// 帶延遲的 RunOnTick：驗票與設旗標都在主執行緒，和離開賽道那一支之間沒有先後空窗。
@@ -1813,6 +1900,7 @@ public sealed class Plugin : IDalamudPlugin {
 			}
 			// 離開前 isRunning 已經被關掉（升到 40 級、取消啟用）時上面那段不會跑，這裡補放開。
 			ReleaseHeldKeys();
+			var raceTerritory = _raceStartTerritory;
 			if (_raceStartTerritory != 0) {
 				if (Configuration.BoundaryMode) {
 					TrackMemory.EndBoundaryRace(_raceStartTerritory, Configuration.BoundaryPhase == 1);
@@ -1850,6 +1938,7 @@ public sealed class Plugin : IDalamudPlugin {
 				Log.Info($"[Route] 本場沿內建路線：換線 {_route.LaneChanges} 次、跟丟重找 {_route.Reacquires} 次、平均離目標車道 {(_route.ErrSamples > 0 ? $"{_route.ErrSum / _route.ErrSamples:F1}" : "?")} 米");
 				_route.Reset(null);
 			}
+			if (raceTerritory != 0) RecordRace(raceTerritory, expKnown ? LastRaceExpGain : _resultExp);
 			if (_mgpOnRaceEnter >= 0 || _resultDump != null) {
 				var mgp = GoldSaucerCoin();
 				// 自己那一列（[9]）只在兩場最後一名的資料對過：先每場附整份結果視窗，非最後一名的場次對過再拿掉。

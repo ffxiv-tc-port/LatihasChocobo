@@ -18,7 +18,7 @@ namespace LatihasChocobo;
 [SuppressMessage("ReSharper", "InconsistentNaming")]
 [SuppressMessage("ReSharper", "InvertIf")]
 [SuppressMessage("ReSharper", "SpecifyACultureInStringConversionExplicitly")]
-public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false) {
+public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false) {
 	private const ImGuiTableFlags ImGuiTableFlag = ImGuiTableFlags.Borders | ImGuiTableFlags.Resizable | ImGuiTableFlags.RowBg;
 
 	private static readonly Vector4 green = new(0, 1, 0, 1),
@@ -334,6 +334,7 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					if (ImGui.SmallButton("解除急停")) ClearStopLatch("按下「解除急停」");
 				}
 				ImGui.Separator();
+				DrawRaceInfo();
 				if (!Configuration.Enabled) return;
 				if (SessionActive) {
 					if (ImGui.Button("停止")) StopSession("按下「停止」");

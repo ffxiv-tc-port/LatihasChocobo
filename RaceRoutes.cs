@@ -158,7 +158,7 @@ internal sealed class RouteFollower {
 	}
 
 	// 高度差超過 3 米的點加重懲罰：賽道交叉處上下層水平距離很近。
-	private static int Nearest(RouteLane lane, Vector3 pos, int lo, int hi, out float bestD2) {
+	internal static int Nearest(RouteLane lane, Vector3 pos, int lo, int hi, out float bestD2) {
 		lo = Math.Max(lo, 0);
 		hi = Math.Min(hi, lane.P.Length - 1);
 		var best = lo;
