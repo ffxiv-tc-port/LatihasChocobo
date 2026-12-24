@@ -656,13 +656,15 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	/// <summary>
-	/// 安全地取材質的檔名，取不到回 <c>null</c>（<c>null</c> ＝ 讀不到，和「檔名是空字串」分開）。
+	/// 安全地取材質的檔名（原生記憶體上的位元組，只在當幀用），取不到回 <c>false</c>（和「檔名是空的」分開）。
 	/// </summary>
-	internal static unsafe string? TextureFileName(AtkTexture* texture) {
-		if (texture == null || texture->TextureType != TextureType.Resource) return null;
+	internal static unsafe bool TryTextureFileName(AtkTexture* texture, out ReadOnlySpan<byte> fileName) {
+		fileName = default;
+		if (texture == null || texture->TextureType != TextureType.Resource) return false;
 		var resource = texture->Resource;
-		if (resource == null || resource->TexFileResourceHandle == null) return null;
-		return resource->TexFileResourceHandle->ResourceHandle.FileName.ToString();
+		if (resource == null || resource->TexFileResourceHandle == null) return false;
+		fileName = resource->TexFileResourceHandle->ResourceHandle.FileName.AsSpan();
+		return true;
 	}
 
 	// 三個多載都只收非 null 的節點，呼叫端不必再驗；這個多載的 root 由呼叫端保證非 null。
@@ -692,13 +694,10 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	internal static string CanUseItemDebug = "";
-
-	// 技能列那一格的按鍵提示字：由 KC_1 推（數字與英文字母鍵），推不出就沿用 "1"。
-	internal static string ItemSlotKeyHint() {
-		var vk = Configuration.KC_1;
-		if (vk is >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5A) return ((char)vk).ToString();
-		return "1";
-	}
+	private static TextureType? _canUseItemDebugType;
+	private static string _canUseItemDebugTypeText = "";
+	private static byte[] _canUseItemFile = [];
+	private static string _canUseItemFileText = "";
 
 	/// <summary>
 	/// 判斷技能列第 1 格上是不是掛著可用的道具。
@@ -711,11 +710,16 @@ public sealed class Plugin : IDalamudPlugin {
 		AtkImageNode* FinalImageNode = null;
 		try {
 			var _ActionBar = (AtkUnitBase*)GameGui.GetAddonByName("_ActionBar", 1).Address;
-			foreach (var BaseComponentNodew in AllAtkUnitBaseByType(_ActionBar, 1005)) {
-				var slot = ComponentOf(BaseComponentNodew.Node);
+			if (_ActionBar == null || _ActionBar->UldManager.NodeList == null) { CanUseItemDebug = "(null)"; return false; }
+			// 按鍵提示比位元組：單一 ASCII 字元的文字＝單一位元組（同 ReadRaceSlots），不每幀解碼成字串。
+			var hint = KeyHintByte(Configuration.KC_1, (byte)'1');
+			for (var i = 0; i < _ActionBar->UldManager.NodeListCount; i++) {
+				var node = _ActionBar->UldManager.NodeList[i];
+				if (node == null || (int)node->Type != 1005) continue;
+				var slot = ComponentOf(node);
 				if (slot == null) continue;
 				var TextNode = FindFirstNodeByType(slot->UldManager, (int)NodeType.Text);
-				if (TextOfNode(TextNode) != ItemSlotKeyHint()) continue;
+				if (HintOf(TextNode) != hint) continue;
 				var dragDrop = ComponentOf(FindFirstNodeByType(slot->UldManager, 1002));
 				if (dragDrop == null) break;
 				var icon = ComponentOf(FindFirstNodeByType(dragDrop->UldManager, 1001));
@@ -728,18 +732,29 @@ public sealed class Plugin : IDalamudPlugin {
 			if (FinalImageNode == null) { CanUseItemDebug = "(null)"; return false; }
 			var texture = TextureOfImageNode(FinalImageNode);
 			if (texture == null) { CanUseItemDebug = "(parts)"; return false; }
-			if (texture->TextureType != TextureType.Resource) { CanUseItemDebug = $"(type={texture->TextureType})"; return false; }
-			var fileName = TextureFileName(texture);
-			if (fileName == null) { CanUseItemDebug = "(res)"; return false; }
-			CanUseItemDebug = fileName;
-			return !CanUseItemDebug.Contains("070101");
+			if (texture->TextureType != TextureType.Resource) {
+				if (texture->TextureType != _canUseItemDebugType) {
+					_canUseItemDebugType = texture->TextureType;
+					_canUseItemDebugTypeText = $"(type={texture->TextureType})";
+				}
+				CanUseItemDebug = _canUseItemDebugTypeText;
+				return false;
+			}
+			if (!TryTextureFileName(texture, out var fileName)) { CanUseItemDebug = "(res)"; return false; }
+			// 顯示用字串只在檔名變了才重建；判斷直接比位元組（ASCII 子字串，與解碼後的 Contains 等價）。
+			if (!fileName.SequenceEqual(_canUseItemFile)) {
+				_canUseItemFile = fileName.ToArray();
+				_canUseItemFileText = System.Text.Encoding.UTF8.GetString(fileName);
+			}
+			CanUseItemDebug = _canUseItemFileText;
+			return fileName.IndexOf("070101"u8) < 0;
 		} catch (Exception e) {
 			LogThrottled("CanUseItem", e);
 		}
 		return false;
 	}
 
-	// 技能列按鍵提示是單一字元；推不出字元的鍵回 0（＝那一格認不出，照舊做法）。KC_1 沿用 ItemSlotKeyHint 的 "1" 退路。
+	// 技能列按鍵提示是單一字元；推不出字元的鍵回 0（＝那一格認不出，照舊做法）。KC_1 推不出時由呼叫端給 "1"（道具格一向的退路）。
 	private static byte KeyHintByte(int vk, byte fallback = 0) =>
 		vk is >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5A ? (byte)vk : fallback;
 
@@ -1377,8 +1392,7 @@ public sealed class Plugin : IDalamudPlugin {
 				var speedNode = lastNode->GetAsAtkImageNode();
 				// IsVisible() 也是 [MemberFunction]，一樣要在節點確定非 null 之後才叫。
 				if (speedNode != null && speedNode->IsVisible()) {
-					var fileName = TextureFileName(TextureOfImageNode(speedNode));
-					if (fileName != null) speedHigh = fileName.Contains("180043");
+					if (TryTextureFileName(TextureOfImageNode(speedNode), out var fileName)) speedHigh = fileName.IndexOf("180043"u8) >= 0;
 				}
 			}
 		}
@@ -1387,7 +1401,8 @@ public sealed class Plugin : IDalamudPlugin {
 		if (counterNode == null) return;
 		var counter = counterNode->GetAsAtkCounterNode();
 		if (counter == null) return;
-		var hpText = counter->NodeText.ToString();
+		// 解碼到堆疊上的緩衝區（與 NodeText.ToString() 逐字相同），每幀不配置字串。
+		var hpText = RaceTactics.DecodeUtf8(counter->NodeText.AsSpan(), stackalloc char[64]);
 		// 用 TryParse：文字還沒填好時沿用前值，不會每幀丟例外＋記一行警告。
 		if (hpText.Length >= 2 && float.TryParse(hpText[..^1], out var hp)) HpPercent = hp;
 	}
@@ -1399,13 +1414,25 @@ public sealed class Plugin : IDalamudPlugin {
 	private static unsafe void UpdateRacePercent() {
 		var found = false;
 		var _ToDoList = (AtkUnitBase*)GameGui.GetAddonByName("_ToDoList", 1).Address;
-		foreach (var BaseComponentNode in AllAtkUnitBaseByType(_ToDoList, 1008)) {
+		if (_ToDoList == null || _ToDoList->UldManager.NodeList == null) return;
+		// 與 AllAtkUnitBaseByType＋TextOfNode 同一條走訪與判空，但不建清單、文字解碼到堆疊緩衝區；
+		// StartsWith 照舊用目前文化（string.StartsWith(string) 的語意）。
+		Span<char> buf = stackalloc char[256];
+		var uld = _ToDoList->UldManager;
+		for (var i = 0; i < uld.NodeListCount; i++) {
+			var BaseComponentNode = uld.NodeList[i];
+			if (BaseComponentNode == null || (int)BaseComponentNode->Type != 1008) continue;
 			// GetComponent() 回 null 時 ->UldManager 是存取違規入口（見 ComponentOf 的說明）。
-			var component = ComponentOf(BaseComponentNode.Node);
+			var component = ComponentOf(BaseComponentNode);
 			if (component == null) continue;
-			foreach (var NodeText in AllAtkUnitBaseByType(component->UldManager, (int)NodeType.Text)) {
-				var str = TextOfNode(NodeText.Node);
-				if (!str.StartsWith("進度：")) continue;
+			var cu = component->UldManager;
+			if (cu.NodeList == null) continue;
+			for (var j = 0; j < cu.NodeListCount; j++) {
+				var NodeText = cu.NodeList[j];
+				if (NodeText == null || (int)NodeText->Type != (int)NodeType.Text) continue;
+				var textNode = NodeText->GetAsAtkTextNode();
+				var str = textNode == null ? ReadOnlySpan<char>.Empty : RaceTactics.DecodeUtf8(textNode->NodeText.AsSpan(), buf);
+				if (!str.StartsWith("進度：", StringComparison.CurrentCulture)) continue;
 				if (RaceTactics.ParseTodoProgress(str, out var pct)
 				    && RaceTactics.AcceptProgressReading(pct, RaceProgressPct < 0, (NowTicks() - _raceEnteredTicks) / 10_000_000f)) {
 					RaceProgressPct = pct;

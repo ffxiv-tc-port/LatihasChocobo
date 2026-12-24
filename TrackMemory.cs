@@ -151,7 +151,9 @@ public static class TrackMemory {
 
 	public static void RecordObject(uint dataId, Vector3 pos) {
 		if (SkipRecording.Contains(dataId)) return;
-		if (_curObjs.Any(o => o.DataId == dataId && Vector3.Distance(o.Position, pos) < ObjMerge)) return;
+		// 每幀每個物件呼叫：用迴圈不用捕獲參數的 lambda（閉包在方法入口就配置）。
+		foreach (var o in _curObjs)
+			if (o.DataId == dataId && Vector3.Distance(o.Position, pos) < ObjMerge) return;
 		_curObjs.Add(new TrackedObject { DataId = dataId, X = pos.X, Y = pos.Y, Z = pos.Z });
 	}
 
@@ -163,7 +165,8 @@ public static class TrackMemory {
 
 	// 記錄對手位置作為賽道路點（對手一定在賽道上）
 	public static void RecordOpponentWaypoint(Vector3 pos, float rot) {
-		if (_curWps.Any(w => Vector3.Distance(w.Position, pos) < WpStep)) return;
+		foreach (var w in _curWps)
+			if (Vector3.Distance(w.Position, pos) < WpStep) return;
 		_curWps.Add(new TrackWaypoint { X = pos.X, Y = pos.Y, Z = pos.Z, Rotation = rot });
 	}
 
@@ -226,9 +229,12 @@ public static class TrackMemory {
 		return path;
 	}
 
+	// 沒有資料時回傳的共用空清單：呼叫端都只讀（每幀路徑不再每次 new）。
+	private static readonly List<TrackWaypoint> NoPath = [];
+
 	public static List<TrackWaypoint> GetOrderedPath(ushort territory) {
 		if (_pathCache.TryGetValue(territory, out var cached)) return cached;
-		if (!_db.TryGetValue(territory, out var data)) return [];
+		if (!_db.TryGetValue(territory, out var data)) return NoPath;
 		var confirmed = data.Waypoints.Where(w => w.SeenCount >= ConfirmCount).ToList();
 		var path = BuildOrderedPath(confirmed);
 		_pathCache[territory] = path;
@@ -248,14 +254,23 @@ public static class TrackMemory {
 		if (!_db.TryGetValue(territory, out var data)) return Plugin.Direction.InValid;
 		if (data.LeftBoundary.Count == 0 || data.RightBoundary.Count == 0) return Plugin.Direction.InValid;
 		var p2 = new Vector2(playerPos.X, playerPos.Z);
-		var localLeft = data.LeftBoundary.Where(w => Vector2.Distance(p2, new Vector2(w.X, w.Z)) < localRadius).ToList();
-		var localRight = data.RightBoundary.Where(w => Vector2.Distance(p2, new Vector2(w.X, w.Z)) < localRadius).ToList();
-		if (localLeft.Count == 0 || localRight.Count == 0) return Plugin.Direction.InValid;
-		var leftDist = localLeft.Min(w => Vector2.Distance(p2, new Vector2(w.X, w.Z)));
-		var rightDist = localRight.Min(w => Vector2.Distance(p2, new Vector2(w.X, w.Z)));
+		// 每幀路徑：等同「篩出 localRadius 內的點、沒有就 InValid、再取最近距離」，不建清單與閉包。
+		var leftDist = NearestWithin(data.LeftBoundary, p2, localRadius);
+		var rightDist = NearestWithin(data.RightBoundary, p2, localRadius);
+		if (leftDist < 0 || rightDist < 0) return Plugin.Direction.InValid;
 		if (leftDist < warningDist && leftDist < rightDist) return Plugin.Direction.Right;
 		if (rightDist < warningDist && rightDist < leftDist) return Plugin.Direction.Left;
 		return Plugin.Direction.InValid;
+	}
+
+	// radius 內最近的點的 2D 距離；一個都沒有回 -1。
+	private static float NearestWithin(List<TrackWaypoint> pts, Vector2 p2, float radius) {
+		var best = -1f;
+		foreach (var w in pts) {
+			var d = Vector2.Distance(p2, new Vector2(w.X, w.Z));
+			if (d < radius && (best < 0 || d < best)) best = d;
+		}
+		return best;
 	}
 
 	// 近距路線追蹤：找到當前最近路點後，取前方 ~15u 的路點作為目標方向（跳過短距擺動）
@@ -307,14 +322,13 @@ public static class TrackMemory {
 	// 找前方最近的確認好物件位置（記憶中），回傳 (方向, 距離)；無時回傳 InValid
 	public static (Plugin.Direction dir, float dist) GetNearestMemoryGoodObjectAhead(
 		ushort territory, Vector3 playerPos, float playerRot,
-		IEnumerable<uint> goodDataIds, float maxDist = 40f) {
+		ICollection<uint> goodDataIds, float maxDist = 40f) {
 		if (!_db.TryGetValue(territory, out var data)) return (Plugin.Direction.InValid, 0f);
-		var goodSet = new HashSet<uint>(goodDataIds);
 		var fwd = new Vector2(MathF.Sin(playerRot), MathF.Cos(playerRot));
 		var p2 = new Vector2(playerPos.X, playerPos.Z);
 		var best = (dir: Plugin.Direction.InValid, dist: float.MaxValue);
 		foreach (var o in data.Objects) {
-			if (!goodSet.Contains(o.DataId) || o.SeenCount < ConfirmCount) continue;
+			if (!goodDataIds.Contains(o.DataId) || o.SeenCount < ConfirmCount) continue;
 			var toObj = new Vector2(o.X - p2.X, o.Z - p2.Y);
 			var dist = toObj.Length();
 			if (dist > maxDist || dist < 3f) continue;

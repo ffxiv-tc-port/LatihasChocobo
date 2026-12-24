@@ -125,6 +125,16 @@ internal static class RaceTactics {
 		return name.Length == 6 || name[6] is (byte)'.' or (byte)'_' ? v : -1;
 	}
 
+	/// <summary>
+	/// UTF-8 → UTF-16，結果與 <c>Encoding.UTF8.GetString</c>（＝CS <c>Utf8String.ToString()</c>）逐字相同。
+	/// UTF-8 每個位元組最多解出一個 UTF-16 字元 ⇒ 位元組數放得進 <paramref name="buf"/> 就不配置；太長才配置一次。
+	/// </summary>
+	public static ReadOnlySpan<char> DecodeUtf8(ReadOnlySpan<byte> utf8, Span<char> buf) {
+		if (utf8.IsEmpty) return ReadOnlySpan<char>.Empty;
+		if (utf8.Length <= buf.Length) return buf[..System.Text.Encoding.UTF8.GetChars(utf8, buf)];
+		return System.Text.Encoding.UTF8.GetString(utf8).AsSpan();
+	}
+
 	/// <summary>任務清單文字「進度：N%」→ 已跑的路程 N（遊戲顯示的就是已跑的，越跑越大）；不是這行或讀不出回 false。</summary>
 	public static bool ParseTodoProgress(ReadOnlySpan<char> text, out int pct) {
 		pct = 0;
