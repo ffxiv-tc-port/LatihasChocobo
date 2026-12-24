@@ -365,8 +365,6 @@ public class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.None, false
 					}}");
 				if (Configuration.DirectMovement)
 					ImGui.TextDisabled($"加速／轉向直送：{RaceDirectDrive.State switch {
-						RaceDirectDrive.InitState.Ready when RaceDirectDrive.JumpBroken => "已就緒（這場跳躍改用送鍵：直送跳躍沒離地）",
-						RaceDirectDrive.InitState.Ready when !RaceDirectDrive.JumpHooked => $"已就緒（跳躍用送鍵：{RaceDirectDrive.JumpDetail}）",
 						RaceDirectDrive.InitState.Ready => "已就緒",
 						RaceDirectDrive.InitState.NotTried => "?（還沒掛上）",
 						_ => $"不可用，改用送鍵（{RaceDirectDrive.StateDetail}）",

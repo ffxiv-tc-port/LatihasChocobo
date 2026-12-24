@@ -7,16 +7,16 @@ using Dalamud.Hooking;
 using Dalamud.Game;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
-using FFXIVClientStructs.FFXIV.Client.System.Input;
 
 namespace LatihasChocobo;
 
 /// <summary>
 /// 加速／轉向／跳躍改由遊戲自己的 HandleInput 處理（不送鍵、不需前景）。決策層照舊呼叫 KeyDown／KeyUp，
 /// 這裡把移動鍵記成「虛擬鍵」；HandleInput 原函式執行期間它查「前進／左右／跳躍有沒有按」時，替虛擬鍵回答「有」，
-/// 指令與按鍵旗標由遊戲自己送、自己寫（和真的按鍵相同，本機的衝刺／轉向動畫也照常）。本機跳躍在 HandleInput 外讀，
-/// 另外在虛擬跳躍鍵按下那一幀之後的遊戲更新裡，對 IsInputIdPressed(跳躍) 回答「有」（AnswerJump）。
-/// 不變式：不寫遊戲記憶體、不自己送指令；除了 AnswerJump，輸入查詢只在 HandleInput 原函式期間、同一執行緒才改答案，其餘照原函式；
+/// 指令與按鍵旗標由遊戲自己送、自己寫（和真的按鍵相同，本機的衝刺／轉向動畫也照常）。
+/// 跳躍只有 HandleInput 送的指令 0x10：比賽中遊戲本機的跳躍請求被權限表擋掉（Permission 96 對「陸行鳥競賽中」為否），
+/// 賽鳥跳躍由伺服器處理，所以不另外回答 HandleInput 以外的輸入查詢。
+/// 不變式：不寫遊戲記憶體、不自己送指令；輸入查詢只在 HandleInput 原函式期間、同一執行緒才改答案，其餘一律照原函式；
 /// 玩家自己按的鍵照原函式回答（兩者取「或」）；director 指標只在該次呼叫內使用。只在主執行緒使用。
 /// </summary>
 internal static unsafe class RaceDirectDrive {
@@ -34,10 +34,6 @@ internal static unsafe class RaceDirectDrive {
 	private static Hook<HandleInputDelegate>? _hook;
 	// 兩個輸入查詢 hook 平時停用（全遊戲每幀呼叫很多次），只在開車時打開（Tick）。
 	private static Hook<InputQueryDelegate>? _downHook, _pressedHook;
-	// 遊戲的 IsInputIdPressed：本機跳躍不在 HandleInput 裡讀（那裡只送指令），要在整個遊戲更新期間回答。
-	// 拿不到＝跳躍改用送鍵（JumpDirect 為 false），加速／轉向照舊。
-	private static Hook<InputQueryDelegate>? _jumpHook;
-	internal static string JumpDetail = "";
 	private static int _flagBase;
 	internal static InitState State = InitState.NotTried;
 	internal static string StateDetail = "";
@@ -50,24 +46,14 @@ internal static unsafe class RaceDirectDrive {
 	private static long _fedAt, _lastCall;
 	private static bool _modeOk;
 	// 本場統計（賽後一行）：想加速的幀數、其中遊戲加速旗標為開的幀數、跳躍次數。
-	private static int _wantAccelFrames, _accelFlagFrames, _jumps;
+	private static int _wantAccelFrames, _accelFlagFrames, _jumps, _jumpAnswers;
 	private static bool _flagAccel, _flagBrake;
 	private static long _flagAt;
-	// 框架幀序號（Tick 遞增）；_jumpFrame＝虛擬跳躍鍵按下的那一幀，只在那一幀之後的遊戲更新裡回答「剛按下」。
-	private static long _frame, _jumpFrame = -1;
-	private static int _mainThread;
 
 	// 掛上了但比賽中遊戲一直沒呼叫 HandleInput＝這場改回送鍵（Plugin 判定、每場重設）。
 	internal static bool Stalled;
-	// 直送跳躍量不到離地＝這場跳躍改用送鍵（Plugin 判定、每場重設）。
-	internal static bool JumpBroken;
 
 	internal static bool Active => State == InitState.Ready && Plugin.Configuration.DirectMovement && !Stalled;
-
-	/// <summary>跳躍也走虛擬鍵；false＝跳躍照舊送鍵（要前景）。</summary>
-	internal static bool JumpDirect => Active && _jumpHook != null && !JumpBroken;
-
-	internal static bool JumpHooked => _jumpHook != null;
 
 	internal static bool CalledWithin(long ms) => Environment.TickCount64 - _lastCall <= ms;
 
@@ -137,38 +123,6 @@ internal static unsafe class RaceDirectDrive {
 		_flagBase = layout.FlagBase;
 		State = InitState.Ready;
 		Plugin.Log.Information($"[DirectDrive] 加速／轉向直送已就緒（旗標位移 0x{_flagBase:X}、輸入查詢 0x{layout.InputDown:X}／0x{layout.InputPressed:X}）");
-		InitJump(scanner, interop, layout, fn, textBase, textEnd);
-	}
-
-	// 跳躍掛不上不影響加速／轉向：只記原因，跳躍照舊送鍵。
-	private static void InitJump(ISigScanner scanner, IGameInteropProvider interop, HandleInputLayout layout, nint fn, nint textBase, nint textEnd) {
-		var q = (nint)InputData.Addresses.IsInputIdPressed.Value;
-		string? why = null;
-		if (q < textBase || q >= textEnd) why = "找不到遊戲的「剛按下」輸入查詢";
-		else if (q == layout.InputPressed || q == layout.InputDown || q == fn) why = "「剛按下」輸入查詢與賽鳥輸入處理重複";
-		else if (!ReadsPressedMask(scanner, q, textBase, textEnd) || !ReadsPressedMask(scanner, layout.InputPressed, textBase, textEnd))
-			why = "「剛按下」輸入查詢讀的不是同一份按鍵狀態";
-		if (why == null) {
-			try {
-				_jumpHook = interop.HookFromAddress<InputQueryDelegate>(q, JumpDetour);
-			} catch (Exception e) {
-				_jumpHook?.Dispose();
-				_jumpHook = null;
-				why = $"掛載失敗：{e.Message}";
-			}
-		}
-		if (why != null) {
-			JumpDetail = why;
-			Plugin.Log.Information($"[DirectDrive] 跳躍直送停用，跳躍改用送鍵：{why}");
-			return;
-		}
-		Plugin.Log.Information($"[DirectDrive] 跳躍直送已就緒（輸入查詢 0x{q:X}）");
-	}
-
-	// 兩個「剛按下」查詢都讀 InputData+0x4B0（這一幀剛按下的鍵）：mov eax, [rbx+0x4B0]。讀副本（見 InitCore）。
-	private static bool ReadsPressedMask(ISigScanner scanner, nint f, nint textBase, nint textEnd) {
-		var at = scanner.IsCopy ? scanner.TextSectionBase + (f - textBase) : f;
-		return new ReadOnlySpan<byte>((void*)at, (int)Math.Min(0x100, textEnd - f)).IndexOf((ReadOnlySpan<byte>)[0x8B, 0x83, 0xB0, 0x04, 0x00, 0x00]) >= 0;
 	}
 
 	private static int ModeFieldOffset() =>
@@ -183,8 +137,6 @@ internal static unsafe class RaceDirectDrive {
 	private static void DisposeHooks() {
 		_hook?.Dispose();
 		_hook = null;
-		_jumpHook?.Dispose();
-		_jumpHook = null;
 		_downHook?.Dispose();
 		_downHook = null;
 		_pressedHook?.Dispose();
@@ -203,8 +155,6 @@ internal static unsafe class RaceDirectDrive {
 
 	/// <summary>每幀在框架更新開頭呼叫：開車中才打開輸入查詢 hook。不在 HandleInput 期間切換。</summary>
 	internal static void Tick() {
-		_frame++;
-		_mainThread = Environment.CurrentManagedThreadId;
 		if (_downHook == null || _pressedHook == null) return;
 		var on = Driving();
 		if (on == InputHooksOn) return;
@@ -212,11 +162,9 @@ internal static unsafe class RaceDirectDrive {
 			if (on) {
 				_downHook.Enable();
 				_pressedHook.Enable();
-				_jumpHook?.Enable();
 			} else {
 				_downHook.Disable();
 				_pressedHook.Disable();
-				_jumpHook?.Disable();
 			}
 			InputHooksOn = on;
 		} catch (Exception e) {
@@ -238,10 +186,6 @@ internal static unsafe class RaceDirectDrive {
 		if (!Active) return false;
 		var ch = Channel(code);
 		if (ch < 0) return false;
-		if (ch == 3) {
-			if (!JumpDirect) return false;
-			if (!_want[3]) _jumpFrame = _frame;
-		}
 		_want[ch] = true;
 		return true;
 	}
@@ -291,18 +235,12 @@ internal static unsafe class RaceDirectDrive {
 	private static byte DownDetour(nint input, int inputId) =>
 		_answering && Answer(false, inputId) ? (byte)1 : _downHook!.Original(input, inputId);
 
-	private static byte PressedDetour(nint input, int inputId) =>
-		_answering && Answer(true, inputId) ? (byte)1 : _pressedHook!.Original(input, inputId);
-
-	private static byte JumpDetour(nint input, int inputId) =>
-		AnswerJump(inputId) ? (byte)1 : _jumpHook!.Original(input, inputId);
-
-	/// <summary>
-	/// 遊戲的 IsInputIdPressed 的答案：只對跳躍、只在虛擬跳躍鍵按下那一幀之後的那一次遊戲更新、只在主執行緒回答「有」
-	///（和真的按一下空白鍵的「剛按下」一樣只有一幀）；其餘照原函式。
-	/// </summary>
-	internal static bool AnswerJump(int inputId) =>
-		inputId == InputJump && _jumpFrame == _frame && InputHooksOn && Environment.CurrentManagedThreadId == _mainThread;
+	// 剛按下類只有跳躍會回答「有」；HandleInput 讀到就送指令 0x10（_jumpAnswers＝讀到次數）。
+	private static byte PressedDetour(nint input, int inputId) {
+		if (!_answering || !Answer(true, inputId)) return _pressedHook!.Original(input, inputId);
+		_jumpAnswers++;
+		return 1;
+	}
 
 	/// <summary>
 	/// 輸入查詢的答案：回 true＝替虛擬鍵回答「有按」；false＝照原函式（玩家自己的鍵）。
@@ -358,8 +296,8 @@ internal static unsafe class RaceDirectDrive {
 	internal static void LogRaceSummary() {
 		if (_wantAccelFrames == 0 && _jumps == 0) return;
 		var pct = _wantAccelFrames > 0 ? $"{100 * _accelFlagFrames / _wantAccelFrames}%" : "?";
-		Plugin.Log.Information($"[DirectDrive] 本場直送：想加速 {_wantAccelFrames} 幀、其中遊戲加速狀態為開 {_accelFlagFrames} 幀（{pct}）、跳躍 {_jumps} 次");
-		_wantAccelFrames = _accelFlagFrames = _jumps = 0;
+		Plugin.Log.Information($"[DirectDrive] 本場直送：想加速 {_wantAccelFrames} 幀、其中遊戲加速狀態為開 {_accelFlagFrames} 幀（{pct}）、跳躍 {_jumps} 次（遊戲讀到跳躍 {_jumpAnswers} 次）");
+		_wantAccelFrames = _accelFlagFrames = _jumps = _jumpAnswers = 0;
 	}
 }
 
