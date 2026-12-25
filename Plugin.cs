@@ -441,7 +441,8 @@ public sealed class Plugin : IDalamudPlugin {
 		_jumpRecording = false;
 		var outcome = _jumpArc.Result;
 		var lifted = _jumpArc.Lifted && _jumpArc.PeakSec > 0.1f;
-		if (lifted) {
+		var calibrate = _jumpArc.Calibratable;
+		if (calibrate) {
 			// 指數移動平均，避免單次異常影響
 			Configuration.JumpPeakTime = Configuration.JumpPeakTime * 0.7f + _jumpArc.PeakSec * 0.3f;
 			Configuration.JumpPeakHeight = Configuration.JumpPeakHeight * 0.7f + _jumpArc.PeakHeight * 0.3f;
@@ -456,7 +457,7 @@ public sealed class Plugin : IDalamudPlugin {
 			JumpArc.Outcome.Superseded => "下一跳開始，這筆提早結束",
 			_ => "逾時（4 秒 Y 沒回到起跳高度）",
 		};
-		Log.Information($"[Jump] {what}：{(_jumpDirect ? "直送" : "送鍵")}、離地（高出 0.3）{(_jumpArc.LiftSec < 0 ? "-" : $"{_jumpArc.LiftSec:F2} 秒")}、最高點 {_jumpArc.PeakSec:F2} 秒、高 {_jumpArc.PeakHeight:F1}、之後下降 {_jumpArc.Fall:F1}（{(lifted ? "跳起來了，計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
+		Log.Information($"[Jump] {what}：{(_jumpDirect ? "直送" : "送鍵")}、離地（高出 0.3）{(_jumpArc.LiftSec < 0 ? "-" : $"{_jumpArc.LiftSec:F2} 秒")}、最高點 {_jumpArc.PeakSec:F2} 秒、高 {_jumpArc.PeakHeight:F1}、之後下降 {_jumpArc.Fall:F1}（{(calibrate ? "跳起來了，計入校正" : lifted ? $"跳起來了，但最高點晚於 {JumpArc.CalibrateMaxPeakSec:F1} 秒不像單純跳躍，不計入校正" : "不計")}）；校正後 {Configuration.JumpPeakTime:F2} 秒／{Configuration.JumpPeakHeight:F1}");
 	}
 
 	private static unsafe void BeginJumpCost(IGameObject player, long now, bool overTrap, uint objId) {

@@ -11,6 +11,8 @@ internal sealed class JumpArc {
 	// 落地判定至少等 MinTicks；Timeout 秒還沒回到起跳高度就結束這一筆。
 	public const long LiftWindowTicks = 10_000_000L, LiftWindowMaxTicks = 15_000_000L, RisingTicks = 1_000_000L;
 	public const long MinTicks = 3_000_000L, TimeoutTicks = 40_000_000L;
+	// 實機單純跳躍（含伺服器延遲）最高點都在 2.05 秒內；更晚的是跳上坡或台子再掉下來，拿來校正會把起跳距離拉長到撞上陷阱。
+	public const float CalibrateMaxPeakSec = 2.2f;
 
 	public enum Outcome { Pending, Landed, NoLift, Timeout, Superseded }
 
@@ -65,6 +67,9 @@ internal sealed class JumpArc {
 
 	/// <summary>真的跳起來過：高過 PeakMin、之後落地或下降 FallMin 以上。</summary>
 	public bool Lifted => PeakHeight > PeakMin && (Result == Outcome.Landed || Fall >= FallMin);
+
+	/// <summary>可以拿來校正峰值時間與高度：真的跳起來過，且最高點時間像單純跳躍（≤ <see cref="CalibrateMaxPeakSec"/>）。</summary>
+	public bool Calibratable => Lifted && PeakSec is > 0.1f and <= CalibrateMaxPeakSec;
 }
 
 /// <summary>
