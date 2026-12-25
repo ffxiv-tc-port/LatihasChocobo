@@ -288,7 +288,7 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	/// <summary>
-	/// 清除紀錄：跳躍校正（回出廠值）、本次／累計戰績、最近 10 場、賽道記憶（含這一場還沒存的）、上一場結果與配速耗量。
+	/// 清除紀錄：跳躍校正（回出廠值＝實測中位數）、本次／累計戰績、最近 10 場、賽道記憶（含這一場還沒存的）、上一場結果與配速耗量。
 	/// 開關、按鍵、等待秒數等設定不動。建構子與主執行緒呼叫。
 	/// </summary>
 	internal static void ResetRecords(string why) {

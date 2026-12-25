@@ -8,8 +8,8 @@ namespace LatihasChocobo;
 public class MConfiguration : IPluginConfiguration {
 	public string AutoDutyTerritory = "";
 	public bool Enabled, AutoDuty, AutoUseItem = true, DisableSpeedUpWhenLowHP = true, EnableSpeedUpWhenHighHP = true, MaxLevelMode;
-	public float JumpPeakTime = 0.5f;   // 按下跳躍到最高點的秒數（自動校正）
-	public float JumpPeakHeight = 3f;   // 最高點相對起跳的高度差（u）
+	public float JumpPeakTime = RaceAvoid.MeasuredPeakSec;   // 按下跳躍到最高點的秒數（自動校正）
+	public float JumpPeakHeight = RaceAvoid.MeasuredPeakHeight;   // 最高點相對起跳的高度差（u）
 	public int PressMs = 30, AutoDutyWait = 5, CcbMaxStar = 1;
 	// 進賽道後到開始自動操作的等待秒數；-1＝舊設定沒有這欄，Normalize 時沿用 AutoDutyWait（維持兩處同值的既有行為）。
 	public int RaceStartWait = -1;

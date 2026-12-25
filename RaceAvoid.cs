@@ -21,6 +21,8 @@ internal static class RaceAvoid {
 	public const float PickHalfWidth = 2f, MaxDetour = 8f;
 	// 跳過紅陷阱：最高點對準陷阱；至少提前這麼多秒／公尺（太晚＝還沒離地就撞到）。
 	public const float JumpMinLeadSec = 0.5f, JumpMinLeadMeters = 1.5f;
+	// 跳躍校正的出廠值與清除紀錄的回填值：實機計入校正的單純跳躍（最高點 2.2 秒內）中位數。
+	public const float MeasuredPeakSec = 1.29f, MeasuredPeakHeight = 1.4f;
 
 	// 全寬陷阱排：前後 RowDepth 內的地面陷阱算同一排；扣掉判定半徑後最寬的空隙小於 MinGap＝鑽不過去，改跳。
 	// 賽道寬＝內建車道最左到最右再各加 EdgeMargin（實機有陷阱與玩家位置在最外側車道外約 2 米，取保守值）。
