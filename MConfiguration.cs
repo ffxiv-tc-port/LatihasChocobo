@@ -8,8 +8,6 @@ namespace LatihasChocobo;
 public class MConfiguration : IPluginConfiguration {
 	public string AutoDutyTerritory = "";
 	public bool Enabled, AutoDuty, AutoUseItem = true, DisableSpeedUpWhenLowHP = true, EnableSpeedUpWhenHighHP = true, MaxLevelMode;
-	public bool BoundaryMode;
-	public int BoundaryPhase; // 1=靠左, 2=靠右, 0=未啟動
 	public float JumpPeakTime = 0.5f;   // 按下跳躍到最高點的秒數（自動校正）
 	public float JumpPeakHeight = 3f;   // 最高點相對起跳的高度差（u）
 	public int PressMs = 30, AutoDutyWait = 5, CcbMaxStar = 1;
@@ -26,12 +24,13 @@ public class MConfiguration : IPluginConfiguration {
 	public bool DirectMovement;
 	// 配速看體力＋進度（Saucy 做法）；開著時不使用 SpeedHighW、DisableSpeedUpWhenLowHP、EnableSpeedUpWhenHighHP。關掉＝舊做法。
 	public bool SmartPacing = true;
-	// 沒有即時物件要閃或要撿時，沿內建車道路線（彎道走內側）轉向；關掉＝舊做法（賽道記憶）。
-	public bool TrackRoutes = true;
 	public float SpeedHighW = 5f;
 	// 比賽資訊：本次執行／累計戰績與最近 10 場。舊設定沒有這幾欄＝空白戰績；null 與長度由 Normalize 補。
 	public RaceTally RunTally = new(), TotalTally = new();
 	public List<RaceRecord> RaceHistory = new();
+	// 一次性清除紀錄的世代：小於 CurrentRecordsResetGen＝載入時清一次（Plugin.ResetRecords）再存成目前世代。舊設定沒有這欄＝0。
+	public int RecordsResetGen;
+	public const int CurrentRecordsResetGen = 1;
 	public int Version { get; set; }
 	public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 

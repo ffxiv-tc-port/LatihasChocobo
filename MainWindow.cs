@@ -95,16 +95,6 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 			}
 		}
 
-		// ── 邊界線 ──
-		var leftBoundary = TrackMemory.GetBoundaryPath(territory, true);
-		var rightBoundary = TrackMemory.GetBoundaryPath(territory, false);
-		var leftCol = ImGui.ColorConvertFloat4ToU32(new Vector4(0.2f, 0.9f, 0.9f, 0.7f));
-		var rightCol = ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 0.5f, 0.1f, 0.7f));
-		for (var i = 0; i < leftBoundary.Count - 1; i++)
-			dl.AddLine(W2C(leftBoundary[i].X, leftBoundary[i].Z), W2C(leftBoundary[i+1].X, leftBoundary[i+1].Z), leftCol, 1.5f);
-		for (var i = 0; i < rightBoundary.Count - 1; i++)
-			dl.AddLine(W2C(rightBoundary[i].X, rightBoundary[i].Z), W2C(rightBoundary[i+1].X, rightBoundary[i+1].Z), rightCol, 1.5f);
-
 		// ── 未確認路點（暗色小點）──
 		foreach (var w in data.Waypoints) {
 			if (w.SeenCount >= TrackMemory.ConfirmCount) continue;
@@ -394,8 +384,6 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 					EnsureDirectDrive();
 				}
 				TcUi.InfoMarker("加速、轉向與跳躍改成直接回答遊戲自己的賽鳥輸入處理「有沒有按下」，由遊戲照按鍵時的流程送出指令（衝刺、轉向動畫照常），不送按鍵，遊戲視窗不在前景也能用；你自己按著方向鍵時以你的操作為準。找不到遊戲函式時改用送鍵並在聊天欄提示一次。關掉＝送鍵（需要遊戲在前景）。");
-				if (ImGui.Checkbox("沿內建賽道路線跑", ref Configuration.TrackRoutes)) Configuration.Save();
-				TcUi.InfoMarker("沒有即時要閃的障礙或要撿的道具時，沿三條賽道內建的車道路線轉向：彎道挑到前方 40 米最短的車道（內側），直路維持目前車道；起跑區不轉向。路線取自 Saucy（原作者註明來自 Chocoholic）。下一場開始生效。關掉＝舊做法（用插件自己記錄的賽道記憶）。");
 				if (ImGui.Checkbox("滿級模式", ref Configuration.MaxLevelMode)) Configuration.Save();
 				ImGui.Separator();
 				ImGui.Text($"可使用物品：{(canUseItem ? "是" : "否")}。超速：{(speedHigh ? "是" : "否")}。L:{L}。H:{H}");
@@ -418,7 +406,6 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 						RaceDirectDrive.InitState.NotTried => "?（還沒掛上）",
 						_ => $"不可用，改用送鍵（{RaceDirectDrive.StateDetail}）",
 					}}");
-				var (tPct, remU, totU) = TrackMemory.GetTrackProgress(ClientState.TerritoryType, ObjectTable.LocalPlayer!.Position);
 				// 分段寫進堆疊緩衝再交給 ImGui，免得每幀組出好幾個暫存字串。
 				Span<char> line = stackalloc char[320];
 				var n = 0;
@@ -428,7 +415,6 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 				line[n..].TryWrite($" / ", out w); n += w;
 				if (RaceProgressPct < 0) line[n..].TryWrite($"進度：?", out w); else line[n..].TryWrite($"進度：{RaceProgressPct:F0}%（剩餘 {RaceRemainingPct}%）", out w);
 				n += w;
-				if (totU > 0) { line[n..].TryWrite($" / 賽道記憶估計：{tPct:F1}% 剩餘 {remU:F0}/{totU:F0}u", out w); n += w; }
 				line[n..].TryWrite($" / 速度：{CurrentSpeed:F1} u/s", out w); n += w;
 				ImGui.Text(line[..n]);
 			var jumpLead = RaceAvoid.JumpLead(CurrentSpeed, Configuration.JumpPeakTime, 0f);
@@ -606,7 +592,7 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 			NewTab("賽道", () => {
 				if (TcUi.InfoMarker(sameLine: false)) {
 					using var tip = TcUi.BeginTooltip();
-					ImGui.TextUnformatted($"記錄好/壞物件位置與路點，{TrackMemory.ConfirmCount}場後視為確認，用於精準閃避時機與彎道預轉向");
+					ImGui.TextUnformatted($"記錄好/壞物件位置與路點，{TrackMemory.ConfirmCount}場後視為確認：確認過的物件提早閃避、撿東西看得更遠；路點只用來畫下面的路線圖");
 				}
 				ImGui.SameLine();
 				ImGui.TextDisabled(TrackMemory.SavePath);
@@ -616,24 +602,6 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 				ImGui.SameLine();
 				if (ImGui.SmallButton("複製路徑"))
 					ImGui.SetClipboardText(TrackMemory.SavePath);
-				ImGui.Separator();
-				// 邊界模式控制
-				if (!Configuration.BoundaryMode) {
-					if (ImGui.Button("開始邊界校正（自動跑2場）")) {
-						Configuration.BoundaryMode = true;
-						Configuration.BoundaryPhase = 1;
-						Configuration.Save();
-					}
-				} else {
-					var phaseStr = Configuration.BoundaryPhase == 1 ? "第1場：靠左側行駛中..." : "第2場：靠右側行駛中...";
-					ImGui.TextColored(new Vector4(1f, 0.8f, 0.1f, 1f), $"[邊界模式] {phaseStr}");
-					ImGui.SameLine();
-					if (ImGui.SmallButton("取消")) {
-						Configuration.BoundaryMode = false;
-						Configuration.BoundaryPhase = 0;
-						Configuration.Save();
-					}
-				}
 				ImGui.Separator();
 				// 進入賽道時自動切換，否則預設 390
 				var cur = ClientState.TerritoryType;
@@ -674,14 +642,6 @@ public partial class MainWindow() : Window("Chocobo=>CCB?", ImGuiWindowFlags.Non
 					lp = ImGui.GetCursorScreenPos();
 					dl2.AddCircleFilled(lp + new Vector2(6, 8), 4, dot(new Vector4(1f, 1f, 1f, 1)));
 					ImGui.SetCursorScreenPos(lp + new Vector2(14, 0)); ImGui.TextDisabled("玩家");
-					ImGui.SameLine();
-					lp = ImGui.GetCursorScreenPos();
-					dl2.AddLine(lp + new Vector2(2, 8), lp + new Vector2(12, 8), dot(new Vector4(0.2f, 0.9f, 0.9f, 0.8f)), 2);
-					ImGui.SetCursorScreenPos(lp + new Vector2(16, 0)); ImGui.TextDisabled("左邊界");
-					ImGui.SameLine();
-					lp = ImGui.GetCursorScreenPos();
-					dl2.AddLine(lp + new Vector2(2, 8), lp + new Vector2(12, 8), dot(new Vector4(1f, 0.5f, 0.1f, 0.8f)), 2);
-					ImGui.SetCursorScreenPos(lp + new Vector2(16, 0)); ImGui.TextDisabled("右邊界");
 					ImGui.SameLine();
 					lp = ImGui.GetCursorScreenPos();
 					dl2.AddCircleFilled(lp + new Vector2(6, 8), 4, dot(new Vector4(0.75f, 0.3f, 1f, 1f)));

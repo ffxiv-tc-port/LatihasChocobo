@@ -137,6 +137,38 @@ internal sealed class RouteFollower {
 		return predicted > DeadBand ? 1 : predicted < -DeadBand ? -1 : 0;
 	}
 
+	/// <summary>只更新各車道的追蹤點（不轉向的幀也要叫，LateralSpanAt 才不會用到落後的點）。</summary>
+	public void UpdateTracking(Vector3 pos, float progress) {
+		var t = _track;
+		if (t == null) return;
+		for (var l = 0; l < t.Lanes.Length; l++) TrackLane(l, pos, progress);
+	}
+
+	/// <summary>
+	/// 各車道在 <paramref name="at"/> 附近（追蹤點往前 Forward 個點內）的點，換成以 <paramref name="origin"/>、車頭 <paramref name="fwd"/>
+	/// 為準的橫向（右為正，同 Plugin.EvalSide），回最左與最右；找得到的車道不到 2 條＝false（不知道賽道寬）。
+	/// </summary>
+	public bool LateralSpanAt(Vector3 at, Vector3 origin, Vector2 fwd, out float min, out float max) {
+		min = float.MaxValue;
+		max = float.MinValue;
+		var t = _track;
+		if (t == null) return false;
+		var found = 0;
+		for (var l = 0; l < t.Lanes.Length; l++) {
+			var i = _idx[l];
+			if (i < 0) continue;
+			var lane = t.Lanes[l];
+			var j = Nearest(lane, at, i, i + Forward, out var d2);
+			if (d2 > LostDist * LostDist) continue;
+			var q = lane.P[j];
+			var lat = fwd.X * (q.Z - origin.Z) - fwd.Y * (q.X - origin.X);
+			min = MathF.Min(min, lat);
+			max = MathF.Max(max, lat);
+			found++;
+		}
+		return found >= 2;
+	}
+
 	private void TrackLane(int l, Vector3 pos, float progress) {
 		var lane = _track!.Lanes[l];
 		var n = lane.P.Length;

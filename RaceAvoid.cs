@@ -22,7 +22,87 @@ internal static class RaceAvoid {
 	// 跳過紅陷阱：最高點對準陷阱；至少提前這麼多秒／公尺（太晚＝還沒離地就撞到）。
 	public const float JumpMinLeadSec = 0.5f, JumpMinLeadMeters = 1.5f;
 
+	// 全寬陷阱排：前後 RowDepth 內的地面陷阱算同一排；扣掉判定半徑後最寬的空隙小於 MinGap＝鑽不過去，改跳。
+	// 賽道寬＝內建車道最左到最右再各加 EdgeMargin（實機有陷阱與玩家位置在最外側車道外約 2 米，取保守值）。
+	public const float RowDepth = 3f, MinGap = 1.5f, EdgeMargin = 1.5f;
+	// 直線連續陷阱：相鄰間距不超過 max(ChainMinSpacing, 速度×2×峰值時間)（一跳落地前就到下一個）、橫向差 ≤ ChainLatTol。
+	// 貼哪一邊：預設左（使用者指定）；右側比左側寬出 ChainSideBias 以上才貼右（陷阱排在左半邊時）。
+	public const float ChainMinSpacing = 25f, ChainMaxSpacing = 45f, ChainLatTol = 2.5f, ChainSideBias = 1.5f;
+	public const int MaxRowTraps = 16;
+
+	public readonly record struct TrapSeen(float Fwd, float Lat, float R);
+
 	public enum Pick { Ignore, Hold, Left, Right }
+
+	/// <summary>地面陷阱（紫減速、紅眩暈）：可以跳過；障礙怪物會動，不列入全寬排與連續段。</summary>
+	public static bool IsGroundTrap(uint baseId) => baseId is 2005039 or 2005040;
+
+	/// <summary>
+	/// 從 <paramref name="first"/>（最近的擋路陷阱）往前找直線連續的陷阱，依前方距離寫進 <paramref name="chain"/>，回個數（含第一個）。
+	/// 每次取「比上一個遠、間距在 <paramref name="maxSpacing"/> 內、橫向差 ≤ ChainLatTol」中最近的一個。
+	/// </summary>
+	public static int FindChain(ReadOnlySpan<TrapSeen> traps, int first, float maxSpacing, Span<int> chain) {
+		if (first < 0 || first >= traps.Length || chain.Length == 0) return 0;
+		chain[0] = first;
+		var n = 1;
+		var cur = traps[first];
+		while (n < chain.Length) {
+			var best = -1;
+			for (var i = 0; i < traps.Length; i++) {
+				var t = traps[i];
+				var gap = t.Fwd - cur.Fwd;
+				if (gap <= RowDepth || gap > maxSpacing || MathF.Abs(t.Lat - cur.Lat) > ChainLatTol) continue;
+				if (best < 0 || t.Fwd < traps[best].Fwd) best = i;
+			}
+			if (best < 0) break;
+			chain[n++] = best;
+			cur = traps[best];
+		}
+		return n;
+	}
+
+	/// <summary>連續段判定用的最大間距：速度×2×峰值時間（約一跳的滯空距離），夾在 ChainMinSpacing～ChainMaxSpacing。</summary>
+	public static float ChainSpacing(float speed, float peakTime) =>
+		Math.Clamp(MathF.Max(speed, MinSpeed) * 2f * Math.Clamp(peakTime, 0.25f, 2f), ChainMinSpacing, ChainMaxSpacing);
+
+	/// <summary>
+	/// <paramref name="first"/> 所在那一排（前後 RowDepth 內）在賽道 [left, right] 裡扣掉各陷阱 [橫向−R, 橫向+R] 後最寬的空隙。
+	/// 回 true＝空隙 &lt; MinGap（全寬）；<paramref name="members"/>＝這排幾個陷阱。
+	/// </summary>
+	public static bool IsFullWidthRow(ReadOnlySpan<TrapSeen> traps, int first, float left, float right, out float gap, out int members) {
+		gap = right - left;
+		members = 0;
+		if (first < 0 || first >= traps.Length || right <= left) return false;
+		Span<float> lo = stackalloc float[MaxRowTraps], hi = stackalloc float[MaxRowTraps];
+		var f0 = traps[first].Fwd;
+		for (var i = 0; i < traps.Length && members < MaxRowTraps; i++) {
+			var t = traps[i];
+			if (MathF.Abs(t.Fwd - f0) > RowDepth) continue;
+			// 依左端插入排序（最多 16 個）。
+			var k = members++;
+			while (k > 0 && lo[k - 1] > t.Lat - t.R) {
+				lo[k] = lo[k - 1];
+				hi[k] = hi[k - 1];
+				k--;
+			}
+			lo[k] = t.Lat - t.R;
+			hi[k] = t.Lat + t.R;
+		}
+		gap = WidestGap(lo[..members], hi[..members], left, right);
+		return gap < MinGap;
+	}
+
+	/// <summary>[left, right] 扣掉依左端排序的區間後最寬的空隙寬度。</summary>
+	public static float WidestGap(ReadOnlySpan<float> lo, ReadOnlySpan<float> hi, float left, float right) {
+		var best = 0f;
+		var edge = left;
+		for (var i = 0; i < lo.Length; i++) {
+			if (lo[i] > edge) best = MathF.Max(best, MathF.Min(lo[i], right) - edge);
+			edge = MathF.Max(edge, hi[i]);
+			if (edge >= right) return best;
+		}
+		return MathF.Max(best, right - edge);
+	}
 
 	/// <summary>陷阱判定半徑；非陷阱回 0。</summary>
 	public static float Clearance(uint baseId) => baseId switch {

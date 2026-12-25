@@ -145,7 +145,6 @@ public sealed class Plugin : IDalamudPlugin {
 	private static readonly bool[] _hbSealSeen = new bool[3];
 	private static bool _hbBrokenNoticeShown;
 	private static RaceStatus _raceStatusSeen;
-	private static long _lastBoundaryFix;
 	private static bool _jumpRecording;
 	// 這一跳是不是直送；本場起跳／離地次數（[0] 直送、[1] 送鍵，賽後一行）。
 	private static bool _jumpDirect;
@@ -190,6 +189,7 @@ public sealed class Plugin : IDalamudPlugin {
 		Configuration.Normalize();
 		// 先讀賽道資料再掛任何介面：之後的讀寫都以「存檔路徑已經有了」為前提。
 		TrackMemory.Init(PluginInterface.GetPluginConfigDirectory());
+		if (Configuration.RecordsResetGen < MConfiguration.CurrentRecordsResetGen) ResetRecords("更新後第一次載入，清掉舊版的學習值與紀錄");
 		_mainWindow = new MainWindow();
 		WindowSystem.AddWindow(_mainWindow);
 		var p = new CommandInfo(OnCommand) {
@@ -285,6 +285,35 @@ public sealed class Plugin : IDalamudPlugin {
 		StartSession("按下「開始」");
 		if (InRace()) isRunning = true;
 		else if (Configuration.AutoDuty && InAutoDutyTerritory()) RequestRace();
+	}
+
+	/// <summary>
+	/// 清除紀錄：跳躍校正（回出廠值）、本次／累計戰績、最近 10 場、賽道記憶（含這一場還沒存的）、上一場結果與配速耗量。
+	/// 開關、按鍵、等待秒數等設定不動。建構子與主執行緒呼叫。
+	/// </summary>
+	internal static void ResetRecords(string why) {
+		var defaults = new MConfiguration();
+		var oldPeak = Configuration.JumpPeakTime;
+		var oldHeight = Configuration.JumpPeakHeight;
+		var races = Configuration.TotalTally.Races;
+		var history = Configuration.RaceHistory.Count;
+		var now = DateTimeOffset.Now.ToUnixTimeSeconds();
+		Configuration.JumpPeakTime = defaults.JumpPeakTime;
+		Configuration.JumpPeakHeight = defaults.JumpPeakHeight;
+		_jumpCalibrationDirty = false;
+		Configuration.RunTally.Reset(now);
+		Configuration.RunTally.Ended = !SessionActive;
+		Configuration.TotalTally.Reset(now);
+		Configuration.RaceHistory.Clear();
+		Configuration.RecordsResetGen = MConfiguration.CurrentRecordsResetGen;
+		_lastCruiseDrain = RaceTactics.DefaultCruiseDrain;
+		_lastSprintDrain = RaceTactics.DefaultSprintDrain;
+		LastResultTableValid = LastResultSeen = false;
+		LastResultRecord = null;
+		LastRaceExpGain = 0;
+		TrackMemory.ClearAll();
+		Configuration.Save();
+		Log.Information($"[Records] 已清除紀錄（{why}）：跳躍峰值時間 {oldPeak:F2}→{Configuration.JumpPeakTime:F2} 秒、高度 {oldHeight:F2}→{Configuration.JumpPeakHeight:F2}、累計戰績 {races} 場、最近 {history} 場、賽道記憶、配速耗量");
 	}
 
 	internal static bool InAutoDutyTerritory() => Configuration.AutoDutyTerritory.Split('|').Contains(ClientState.TerritoryType.ToString());
@@ -424,6 +453,142 @@ public sealed class Plugin : IDalamudPlugin {
 		_jumpCostUntil = 0;
 		_jumpGate.Reset();
 		_jumpDeferKey = -1;
+		_trapMode = TrapPlan.None;
+		_rowLoggedKey = -1;
+	}
+
+	private enum TrapPlan { None, Hold, Jump, EdgeLeft, EdgeRight }
+
+	// 這一幀前方的地面陷阱（物件掃描時填，只在當幀用）：前方距離／橫向／判定半徑、種類、位置。
+	private static readonly RaceAvoid.TrapSeen[] _rowSeen = new RaceAvoid.TrapSeen[RaceAvoid.MaxRowTraps];
+	private static readonly uint[] _rowIds = new uint[RaceAvoid.MaxRowTraps];
+	private static readonly Vector3[] _rowPos = new Vector3[RaceAvoid.MaxRowTraps];
+	private static int _rowN;
+	// 全寬排（Hold）或連續段（Edge*）一旦判定就維持到通過最後一個陷阱（陷阱不會動，存位置不存物件）或逾時，免得逐幀翻轉。
+	private const int MaxChain = 8;
+	private static TrapPlan _trapMode;
+	private static long _trapModeUntil, _rowLoggedKey = -1;
+	private static readonly Vector3[] _modePos = new Vector3[MaxChain];
+	private static readonly uint[] _modeIds = new uint[MaxChain];
+	private static readonly bool[] _modePassed = new bool[MaxChain];
+	private static readonly long[] _modeKeys = new long[MaxChain];
+	private static int _modeN;
+	private static readonly int[] _chainIdx = new int[MaxChain];
+
+	private static void PlayerFrame(Vector3 playerPos, Vector2 fwdDir, Vector3 p, out float fwd, out float lat) {
+		var dx = p.X - playerPos.X;
+		var dz = p.Z - playerPos.Z;
+		fwd = fwdDir.X * dx + fwdDir.Y * dz;
+		lat = fwdDir.X * dz - fwdDir.Y * dx;
+	}
+
+	/// <summary>
+	/// 擋路的地面陷阱是「全寬排」或「直線連續段」時接手：回 Hold（不轉向）、EdgeLeft／EdgeRight（貼邊界）、Jump（<paramref name="jumpIdx"/>＝要跳的那個，
+	/// 索引進 _rowSeen 等）；都不是回 None（照舊閃避）。賽道寬不知道（沒有內建路線）就不判全寬排。只在主執行緒呼叫。
+	/// </summary>
+	private static TrapPlan PlanTraps(Vector3 playerPos, float playerRot, long now, out int jumpIdx) {
+		jumpIdx = -1;
+		var fwdDir = new Vector2(MathF.Sin(playerRot), MathF.Cos(playerRot));
+		var v = CurrentSpeed;
+		// 最近的擋路地面陷阱（橫向在判定內）。
+		var block = -1;
+		for (var i = 0; i < _rowN; i++)
+			if (MathF.Abs(_rowSeen[i].Lat) < _rowSeen[i].R && (block < 0 || _rowSeen[i].Fwd < _rowSeen[block].Fwd)) block = i;
+		var lead = 0f;
+		if (block >= 0) {
+			var dy = _rowPos[block].Y - playerPos.Y;
+			var slope = Configuration.JumpPeakHeight > 0.1f ? Math.Clamp(dy / Configuration.JumpPeakHeight, -0.5f, 1f) : 0f;
+			lead = RaceAvoid.JumpLead(v, Configuration.JumpPeakTime, slope);
+		}
+		if (_trapMode != TrapPlan.None) {
+			TickTrapMode(playerPos, fwdDir, v, now);
+			if (_trapMode != TrapPlan.None) {
+				if (block >= 0 && _rowSeen[block].Fwd <= lead) {
+					jumpIdx = block;
+					return TrapPlan.Jump;
+				}
+				return _trapMode;
+			}
+		}
+		if (block < 0) return TrapPlan.None;
+		var seen = new ReadOnlySpan<RaceAvoid.TrapSeen>(_rowSeen, 0, _rowN);
+		var b = _rowSeen[block];
+		var hasSpan = _route.LateralSpanAt(_rowPos[block], playerPos, fwdDir, out var laneMin, out var laneMax);
+		// 直線連續段：第一個在 TriggerMax 內就開始貼邊。
+		if (b.Fwd <= RaceAvoid.TriggerMax) {
+			var spacing = RaceAvoid.ChainSpacing(v, Configuration.JumpPeakTime);
+			var n = RaceAvoid.FindChain(seen, block, spacing, _chainIdx);
+			if (n >= 2) {
+				var last = _rowSeen[_chainIdx[n - 1]];
+				var leftRoom = hasSpan ? (b.Lat - b.R) - (laneMin - RaceAvoid.EdgeMargin) : float.NaN;
+				var rightRoom = hasSpan ? (laneMax + RaceAvoid.EdgeMargin) - (b.Lat + b.R) : float.NaN;
+				// 預設貼左（使用者指定）；只有陷阱明顯偏左、右側寬出 ChainSideBias 以上才貼右。
+				var edge = hasSpan && rightRoom > leftRoom + RaceAvoid.ChainSideBias ? TrapPlan.EdgeRight : TrapPlan.EdgeLeft;
+				Log.Information($"[Avoid] 連續陷阱→靠{(edge == TrapPlan.EdgeLeft ? "左" : "右")}＋跳：{n} 個、段長 {last.Fwd - b.Fwd:F1} 米（間距上限 {spacing:F0} 米）、前方 {b.Fwd:F1} 米、陷阱橫向 {b.Lat:+0.0;-0.0;0.0}～{last.Lat:+0.0;-0.0;0.0}、左側剩餘寬度 {(float.IsNaN(leftRoom) ? "?" : $"{leftRoom:F1}")} 米、右側 {(float.IsNaN(rightRoom) ? "?" : $"{rightRoom:F1}")} 米（車道最外側 {(hasSpan ? $"{laneMin:+0.0;-0.0;0.0}～{laneMax:+0.0;-0.0;0.0}" : "?")} 再外推 {RaceAvoid.EdgeMargin:F1}，到陷阱判定邊 {b.R:F1}；負＝貼邊後仍擋路要跳）、速度 {v:F1} u/s");
+				StartTrapMode(edge, n, _chainIdx, b.Fwd, last.Fwd, v, now);
+				return b.Fwd <= lead ? JumpOn(block, out jumpIdx) : edge;
+			}
+		}
+		// 全寬排：在原本會開始閃的距離內才判（不早於起跳距離）。
+		var look = MathF.Max(RaceAvoid.TrapTrigger(v, MathF.Max(0f, b.R - MathF.Abs(b.Lat)), Configuration.MaxLevelMode ? 20f : 15f), lead + 2f);
+		if (!hasSpan || b.Fwd > look) return TrapPlan.None;
+		var left = laneMin - RaceAvoid.EdgeMargin;
+		var right = laneMax + RaceAvoid.EdgeMargin;
+		if (!RaceAvoid.IsFullWidthRow(seen, block, left, right, out var gap, out var members)) return TrapPlan.None;
+		var key = TrapKey(_rowIds[block], _rowPos[block]);
+		if (_rowLoggedKey != key) {
+			_rowLoggedKey = key;
+			Log.Information($"[Avoid] 全寬陷阱→改跳：前方 {b.Fwd:F1} 米、這排 {members} 個、賽道寬 {right - left:F1} 米（車道 {laneMin:+0.0;-0.0;0.0}～{laneMax:+0.0;-0.0;0.0} 各外推 {RaceAvoid.EdgeMargin:F1}）、扣掉判定半徑後最大空隙 {gap:F1} 米（需 {RaceAvoid.MinGap:F1}）、速度 {v:F1} u/s、起跳距離 {lead:F1} 米");
+		}
+		// 同一排的成員一起記，通過最遠的那個才結束。
+		var rowN = 0;
+		var farFwd = b.Fwd;
+		for (var i = 0; i < _rowN && rowN < MaxChain; i++) {
+			if (MathF.Abs(_rowSeen[i].Fwd - b.Fwd) > RaceAvoid.RowDepth) continue;
+			_chainIdx[rowN++] = i;
+			farFwd = MathF.Max(farFwd, _rowSeen[i].Fwd);
+		}
+		StartTrapMode(TrapPlan.Hold, rowN, _chainIdx, b.Fwd, farFwd, v, now);
+		return b.Fwd <= lead ? JumpOn(block, out jumpIdx) : TrapPlan.Hold;
+	}
+
+	private static TrapPlan JumpOn(int idx, out int jumpIdx) {
+		jumpIdx = idx;
+		return TrapPlan.Jump;
+	}
+
+	private static void StartTrapMode(TrapPlan mode, int n, int[] idx, float firstFwd, float lastFwd, float speed, long now) {
+		_trapMode = mode;
+		_modeN = n;
+		for (var i = 0; i < n; i++) {
+			var k = idx[i];
+			_modePos[i] = _rowPos[k];
+			_modeIds[i] = _rowIds[k];
+			_modeKeys[i] = TrapKey(_rowIds[k], _rowPos[k]);
+			_modePassed[i] = false;
+		}
+		// 逾時保險：以目前速度（不低於 3 u/s）跑到最後一個再加 3 秒。
+		_trapModeUntil = now + (long)((lastFwd / MathF.Max(speed, RaceAvoid.MinSpeed) + 3f) * 10_000_000f);
+	}
+
+	// 逐個記通過（連續段每個一行：橫向、有沒有跳），全部通過或逾時就結束接手。
+	private static void TickTrapMode(Vector3 playerPos, Vector2 fwdDir, float speed, long now) {
+		var left = 0;
+		for (var i = 0; i < _modeN; i++) {
+			if (_modePassed[i]) continue;
+			PlayerFrame(playerPos, fwdDir, _modePos[i], out var f, out var l);
+			if (f > 0f) {
+				left++;
+				continue;
+			}
+			_modePassed[i] = true;
+			if (_trapMode != TrapPlan.Hold)
+				Log.Information($"[Avoid] 連續陷阱：通過第 {i + 1}/{_modeN} 個（{RaceAvoid.KindName(_modeIds[i])}），橫向 {l:+0.0;-0.0;0.0} 米（判定 {RaceAvoid.Clearance(_modeIds[i]):F1}）、{(_jumpKey == _modeKeys[i] ? "跳了" : "沒跳")}、速度 {speed:F1} u/s");
+		}
+		if (left == 0 || now > _trapModeUntil) {
+			if (left > 0) Log.Information($"[Avoid] {(_trapMode == TrapPlan.Hold ? "全寬陷阱" : "連續陷阱")}接手逾時結束：還有 {left} 個沒通過");
+			_trapMode = TrapPlan.None;
+		}
 	}
 
 	private static string HoldText(JumpGate.Hold hold) => hold == JumpGate.Hold.Airborne
@@ -1326,7 +1491,6 @@ public sealed class Plugin : IDalamudPlugin {
 	}
 
 	internal static void RequestRace() {
-		LogContentsFinderSelection();
 		if (ClickContentsFinderJoin()) return;
 		OpenContentsFinder();
 		// 🔴 刻意用**帶延遲的** RunOnTick，不用 Task.Run＋RunOnFrameworkThread：後者在 Framework.IsFrameworkUnloading
@@ -1338,23 +1502,6 @@ public sealed class Plugin : IDalamudPlugin {
 			if (DelayTicket.IsCurrent(ticket) && Configuration.Enabled && SessionActive && !StopLatched && !ClickContentsFinderJoin())
 				Log.Info("[RequestRace] 3 秒後補按仍找不到義務搜尋器的「參加」按鈕，自動循環可能停在這裡（沒在排隊的話請手動按參加）");
 		}, TimeSpan.FromSeconds(3));
-	}
-
-	// 診斷：報名前記下任務搜尋器目前選的項目，用來確認 CS 的欄位在台服讀得到正確值，之後才能拿它擋「勾的不是陸行鳥競賽」。
-	// 只讀 agent 本體內的欄位，不解參考向量裡的指標（欄位位置未經台服實機確認）。
-	private static unsafe void LogContentsFinderSelection() {
-		try {
-			var agentModule = AgentModule.Instance();
-			if (agentModule == null) return;
-			var agent = (AgentContentsFinder*)agentModule->GetAgentByInternalId(AgentId.ContentsFinder);
-			if (agent == null) return;
-			var vec = agent->SelectedContent;
-			var span = (long)vec.Last - (long)vec.First;
-			var count = vec.First == null || span < 0 ? -1 : span / sizeof(ContentsId);
-			Log.Information($"[RequestRace] 任務搜尋器目前選擇（診斷，尚未用來擋報名）：SelectedDuty={agent->SelectedDuty.ContentType}/{agent->SelectedDuty.Id}，SelectedContent 筆數={count}，HasRouletteSelected={agent->HasRouletteSelected}");
-		} catch (Exception e) {
-			Log.Information($"[RequestRace] 讀任務搜尋器選擇失敗：{e.GetType().Name}: {e.Message}");
-		}
 	}
 
 	private static void ShowManualStartNotice() {
@@ -1679,14 +1826,6 @@ public sealed class Plugin : IDalamudPlugin {
 		_jumpGate.Update(nowTicks, player.Position.Y);
 		if (_jumpCostUntil != 0) TickJumpCost(player, nowTicks);
 
-		// 邊界模式：全靠左或靠右跑，不閃避物件
-		if (Configuration.BoundaryMode && Configuration.BoundaryPhase > 0) {
-			TrackMemory.RecordBoundaryWaypoint(player.Position, player.Rotation);
-			if (Configuration.BoundaryPhase == 1) TryPress(Configuration.KC_A);
-			else TryPress(Configuration.KC_D);
-			return;
-		}
-
 		var playerPos = player.Position;
 		var playerRot = player.Rotation;
 		var badDir = Direction.InValid;
@@ -1699,6 +1838,7 @@ public sealed class Plugin : IDalamudPlugin {
 		var guardFwd = float.MaxValue;
 		_trapBuf.Clear();
 		_goodBuf.Clear();
+		_rowN = 0;
 		foreach (var obj in ObjectTable) {
 			if (obj.ObjectKind != ObjectKind.EventObj && obj.ObjectKind != ObjectKind.BattleNpc) continue;
 			var baseId = obj.BaseId;
@@ -1708,6 +1848,11 @@ public sealed class Plugin : IDalamudPlugin {
 				var clear = RaceAvoid.Clearance(baseId);
 				_trapBuf.Add((pos.X, pos.Z, clear));
 				var side = EvalSide(playerPos, playerRot, baseId, pos, out var f, out var l);
+				if (RaceAvoid.IsGroundTrap(baseId) && f > 0 && pos.Y - playerPos.Y >= -4 && _rowN < RaceAvoid.MaxRowTraps) {
+					_rowSeen[_rowN] = new RaceAvoid.TrapSeen(f, l, clear);
+					_rowIds[_rowN] = baseId;
+					_rowPos[_rowN++] = pos;
+				}
 				var d = Vector3.Distance(playerPos, pos);
 				// 只有實際會產生有效閃避方向的壞物件才搶佔優先權
 				if (d < badDist && side != Direction.InValid) { badDir = side; badId = baseId; badPos = pos; badFwd = f; badLat = l; badClear = clear; badDist = d; badEnt = obj.EntityId; }
@@ -1745,6 +1890,19 @@ public sealed class Plugin : IDalamudPlugin {
 		var enterHold = goodDir == Direction.Front && goodKey == _pickLockKey && !_pickLockHold;
 		_pickLockKey = goodKey;
 		_pickLockHold = goodDir == Direction.Front;
+		_route.UpdateTracking(playerPos, progressPct);
+		var plan = PlanTraps(playerPos, playerRot, nowTicks, out var ti);
+		if (plan == TrapPlan.Jump) {
+			badDir = Direction.FrontUp;
+			badId = _rowIds[ti];
+			badPos = _rowPos[ti];
+			badFwd = _rowSeen[ti].Fwd;
+			badLat = _rowSeen[ti].Lat;
+			badClear = _rowSeen[ti].R;
+			badEnt = 0;
+		} else if (plan != TrapPlan.None) {
+			badDir = goodDir = Direction.InValid;
+		}
 		var isBad = badDir != Direction.InValid;
 		var dir = isBad ? badDir : goodDir;
 		if (isBad && badDir is Direction.Left or Direction.Right) {
@@ -1756,12 +1914,14 @@ public sealed class Plugin : IDalamudPlugin {
 		else if (dir != Direction.InValid) LogAvoid(goodId, goodPos, 1, goodFwd, goodLat, dir == Direction.FrontUp ? "起跳" : dir == Direction.Front ? "直走" : dir == Direction.Right ? "往右" : "往左");
 		if (_jumpDeferKey != -1 && !(dir == Direction.FrontUp && TrapKey(isBad ? badId : goodId, isBad ? badPos : goodPos) == _jumpDeferKey))
 			DropJumpDefer(nowTicks, "物件已不在起跳範圍（通過、改閃或換了別的物件）");
-		// 邊界修正：靠牆 5u 內強制向內，冷卻 1s，只取本地段落
-		var boundaryFix = nowTicks - _lastBoundaryFix > 10_000_000L
-			? TrackMemory.GetBoundaryCorrection(ClientState.TerritoryType, player.Position, 5f)
-			: Direction.InValid;
-		if (boundaryFix == Direction.Left) { _lastBoundaryFix = nowTicks; TryPress(Configuration.KC_A); goto endPress; }
-		if (boundaryFix == Direction.Right) { _lastBoundaryFix = nowTicks; TryPress(Configuration.KC_D); goto endPress; }
+		// 全寬排：起跳距離外不轉向（不鑽空隙）；連續段：貼邊界（預設左）。
+		if (plan == TrapPlan.Hold) goto endPress;
+		if (plan is TrapPlan.EdgeLeft or TrapPlan.EdgeRight) {
+			var toward = plan == TrapPlan.EdgeLeft ? Configuration.KC_A : Configuration.KC_D;
+			KeyUp(plan == TrapPlan.EdgeLeft ? Configuration.KC_D : Configuration.KC_A);
+			TryPress(toward);
+			goto endPress;
+		}
 		switch (dir) {
 			case Direction.Left:
 				KeyUp(isBad ? Configuration.KC_A : Configuration.KC_D);
@@ -1834,18 +1994,6 @@ public sealed class Plugin : IDalamudPlugin {
 					}
 					break;
 				}
-				// 1. 記憶好物件預靠近（live 目標已在上方 switch 處理；這裡處理無 live 目標時）
-				var (memGoodDir, memGoodDist) = TrackMemory.GetNearestMemoryGoodObjectAhead(
-					ClientState.TerritoryType, player.Position, player.Rotation, GoodObjectType.Keys);
-				if (memGoodDir != Direction.InValid) {
-					if (memGoodDir == Direction.Left) TryPress(Configuration.KC_A);
-					else TryPress(Configuration.KC_D);
-				} else {
-					// 2. 有序路徑追蹤
-					var pathDir = TrackMemory.GetPathDirection(ClientState.TerritoryType, player.Position, player.Rotation);
-					if (pathDir == Direction.Left) TryPress(Configuration.KC_A);
-					else if (pathDir == Direction.Right) TryPress(Configuration.KC_D);
-				}
 				break;
 		}
 		endPress: ;
@@ -1860,7 +2008,7 @@ public sealed class Plugin : IDalamudPlugin {
 			_routeTracks = RaceRoutes.Parse(s);
 		} catch (Exception e) {
 			_routeTracks = [];
-			Log.Warning(e, "[Route] 內建路線讀取失敗，轉向照舊用賽道記憶、推算名次顯示「?」");
+			Log.Warning(e, "[Route] 內建路線讀取失敗：沒有陷阱與撿東西時不轉向、推算名次顯示「?」");
 		}
 		return _routeTracks;
 	}
@@ -1875,14 +2023,13 @@ public sealed class Plugin : IDalamudPlugin {
 	private static void StartRoute(ushort territory) {
 		_route.Reset(null);
 		_routeEpochMs = Environment.TickCount64;
-		if (!Configuration.TrackRoutes) return;
 		foreach (var t in RouteTracks()) {
 			if (t.Territory != territory) continue;
 			_route.Reset(t);
 			Log.Info($"[Route] 沿內建路線跑：區域 {territory}、{t.Lanes.Length} 條車道");
 			return;
 		}
-		Log.Info($"[Route] 區域 {territory} 沒有內建路線，轉向照舊用賽道記憶");
+		Log.Info($"[Route] 區域 {territory} 沒有內建路線：沒有陷阱與撿東西時不轉向");
 	}
 
 	private static void SaveJumpCalibration() {
@@ -2002,8 +2149,7 @@ public sealed class Plugin : IDalamudPlugin {
 		var ticket = DelayTicket.Advance();
 		if (InRace()) {
 			_raceStartTerritory = u;
-			if (Configuration.BoundaryMode) TrackMemory.StartBoundaryRace();
-			else TrackMemory.StartRace();
+			TrackMemory.StartRace();
 			ResetTactics();
 			_raceEnteredTicks = NowTicks();
 			(_expOnRaceEnter, _expMaxOnRaceEnter) = GetCurrentExp();
@@ -2029,18 +2175,7 @@ public sealed class Plugin : IDalamudPlugin {
 			ReleaseHeldKeys();
 			var raceTerritory = _raceStartTerritory;
 			if (_raceStartTerritory != 0) {
-				if (Configuration.BoundaryMode) {
-					TrackMemory.EndBoundaryRace(_raceStartTerritory, Configuration.BoundaryPhase == 1);
-					if (Configuration.BoundaryPhase == 1) {
-						Configuration.BoundaryPhase = 2;
-					} else {
-						Configuration.BoundaryMode = false;
-						Configuration.BoundaryPhase = 0;
-					}
-					Configuration.Save();
-				} else {
-					TrackMemory.EndRace(_raceStartTerritory);
-				}
+				TrackMemory.EndRace(_raceStartTerritory);
 				if (Configuration.SmartItemSkill && _slotLayoutLogged)
 					Log.Info($"[Tactics] 本場身上出現過的賽鳥狀態：{_raceStatusSeen}；遊戲能力狀態{(_actionStatusDistrust ? "不可信，改用按過沒" : _actionStatusEverReady ? "正常" : "沒回報過可用")}；最後讀到進度 {ProgressText(RaceProgressPct)}");
 				if (Configuration.SmartPacing) LogPaceSummary();

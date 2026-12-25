@@ -67,6 +67,8 @@ public partial class MainWindow {
 			ImGui.TextDisabled("推算名次、附近對手、對手狀態、外掛目前判斷：比賽中才有");
 		}
 		DrawJumps();
+		if (ImGui.SmallButton("清除紀錄##lcResetRecords") && ImGui.GetIO().KeyCtrl) ResetRecords("按下「清除紀錄」");
+		TcUi.HoverTip("按住 Ctrl 再點才會清除：跳躍校正（回出廠值）、本次與累計戰績、最近 10 場、賽道記憶、上一場結果與配速耗量。開關與按鍵設定不動。");
 		ImGui.Separator();
 	}
 
