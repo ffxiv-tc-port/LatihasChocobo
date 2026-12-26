@@ -144,7 +144,7 @@ public sealed class Plugin : IDalamudPlugin {
 	// 待確認期間身上出現過封印（道具封印／能力封印）＝這次沒生效不算失敗。
 	private static readonly bool[] _hbSealSeen = new bool[3];
 	private static bool _hbBrokenNoticeShown;
-	private static RaceStatus _raceStatusSeen;
+	private static RaceStatus _raceStatusSeen, _raceStatusPrev;
 	private static bool _jumpRecording;
 	// 這一跳是不是直送；本場起跳／離地次數（[0] 直送、[1] 送鍵，賽後一行）。
 	private static bool _jumpDirect;
@@ -1069,6 +1069,13 @@ public sealed class Plugin : IDalamudPlugin {
 	private static bool TickTactics(IGameObject player, float progress, RaceStatus status, bool statusKnown, long now, bool smartItem, bool legacySkill2, bool direct, bool canSendKeys) {
 		var s = new RaceSituation { Hp = HpPercent, Progress = progress, SpeedHigh = speedHigh, Status = status, StatusKnown = statusKnown };
 		_raceStatusSeen |= s.Status;
+		// 每次出現記一行（帶時間），才能和陷阱通過、對手道具對時；讀不到狀態的幀不更新，免得讀回來時誤記成新出現。
+		if (statusKnown) {
+			var rose = s.Status & ~_raceStatusPrev;
+			_raceStatusPrev = s.Status;
+			if (rose != RaceStatus.None)
+				Log.Information($"[Tactics] 賽鳥狀態出現：{rose}、進度 {ProgressText(progress)}、體力 {(s.Hp < 0 ? "?" : $"{s.Hp:F0}%")}");
+		}
 		TrackSuperSprint(s);
 		// 體力還沒讀到（進賽道到參數列出現之間）：不做任何決定，免得把 -1 當成體力見底。
 		if (s.Hp < 0) return SlotAbility2 <= 0 && legacySkill2;
@@ -1386,7 +1393,7 @@ public sealed class Plugin : IDalamudPlugin {
 		Array.Clear(_hbBroken);
 		Array.Clear(_hbSealSeen);
 		_hbBrokenNoticeShown = false;
-		_raceStatusSeen = RaceStatus.None;
+		_raceStatusSeen = _raceStatusPrev = RaceStatus.None;
 		HpPercent = -1;
 		RaceProgressPct = -1;
 		RaceRemainingPct = 100;
