@@ -141,6 +141,15 @@ internal static class RaceAvoid {
 		return MathF.Max(lead, MathF.Max(JumpMinLeadMeters, v * JumpMinLeadSec));
 	}
 
+	// 紫減速（全寬排或連續段才跳）：按下後約這麼多秒抵達。照最高點對準起跳的話，坡上加上整排的前後深度會在排尾落地吃到加重。
+	public const float SlowTrapLeadSec = 0.7f;
+
+	/// <summary>跳紫減速的起跳距離：目前速度 × <see cref="SlowTrapLeadSec"/>，下限同 <see cref="JumpLead"/>。</summary>
+	public static float SlowTrapLead(float speed) {
+		var v = MathF.Max(speed, MinSpeed);
+		return MathF.Max(v * SlowTrapLeadSec, MathF.Max(JumpMinLeadMeters, v * JumpMinLeadSec));
+	}
+
 	/// <summary>
 	/// 要不要為好物件（寶箱、增益點）改道：橫向在判定內直走；改得來才轉（時間夠橫移）；否則不管。
 	/// <paramref name="locked"/>＝已鎖定的目標：只在反應時間內才放棄（速度讀數逐幀跳動，不再用橫移時間判）；<paramref name="holding"/>＝上一幀在直走：
@@ -190,4 +199,23 @@ internal static class RaceAvoid {
 		3596 => "移動障礙怪物",
 		_ => "?",
 	};
+}
+
+/// <summary>
+/// 位置差分測速：距上一個取樣點滿 <see cref="SampleTicks"/> 才算一次並換起點。
+/// 不可每幀覆寫起點再丟掉太短的間隔：高幀率下每幀都不到門檻，數值只在卡頓幀更新，會凍結數十秒且偏低。
+/// </summary>
+internal sealed class SpeedMeter {
+	public const long SampleTicks = 1_000_000L;
+	private System.Numerics.Vector3 _pos;
+	private long _ticks;
+
+	public float Speed { get; private set; }
+
+	public void Sample(System.Numerics.Vector3 pos, long nowTicks) {
+		if (_ticks != 0 && nowTicks - _ticks < SampleTicks) return;
+		if (_ticks != 0) Speed = System.Numerics.Vector3.Distance(pos, _pos) / ((nowTicks - _ticks) / 10_000_000f);
+		_pos = pos;
+		_ticks = nowTicks;
+	}
 }

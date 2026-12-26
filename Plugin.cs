@@ -156,8 +156,7 @@ public sealed class Plugin : IDalamudPlugin {
 	private static JumpGate.Hold _jumpDeferHold;
 	// 跳躍校正值只改記憶體，離開賽道或卸載時才存檔（賽中不在主執行緒同步寫檔）。
 	private static bool _jumpCalibrationDirty;
-	private static Vector3 _prevPos;
-	private static long _prevPosTick;
+	private static readonly SpeedMeter _speedMeter = new();
 	internal static float CurrentSpeed;
 	// 這場比賽已經確保過一次前景（或本來就在前景）；離開比賽時清掉。只在主執行緒讀寫。
 	private static bool _raceForegroundClaimed;
@@ -495,7 +494,9 @@ public sealed class Plugin : IDalamudPlugin {
 		for (var i = 0; i < _rowN; i++)
 			if (MathF.Abs(_rowSeen[i].Lat) < _rowSeen[i].R && (block < 0 || _rowSeen[i].Fwd < _rowSeen[block].Fwd)) block = i;
 		var lead = 0f;
-		if (block >= 0) {
+		if (block >= 0 && _rowIds[block] == 2005039) {
+			lead = RaceAvoid.SlowTrapLead(v);
+		} else if (block >= 0) {
 			var dy = _rowPos[block].Y - playerPos.Y;
 			var slope = Configuration.JumpPeakHeight > 0.1f ? Math.Clamp(dy / Configuration.JumpPeakHeight, -0.5f, 1f) : 0f;
 			lead = RaceAvoid.JumpLead(v, Configuration.JumpPeakTime, slope);
@@ -1814,12 +1815,8 @@ public sealed class Plugin : IDalamudPlugin {
 		}
 		if (notSpeedHigh) TryPress(Configuration.KC_W);
 		// 速度計算（player 已在上面驗過非 null）
-		if (_prevPosTick > 0) {
-			var dt = (nowTicks - _prevPosTick) / 10_000_000f;
-			if (dt > 0.01f) CurrentSpeed = Vector3.Distance(player.Position, _prevPos) / dt;
-		}
-		_prevPos = player.Position;
-		_prevPosTick = nowTicks;
+		_speedMeter.Sample(player.Position, nowTicks);
+		CurrentSpeed = _speedMeter.Speed;
 
 		// 跳躍弧線錄製：追蹤按下 SPACE 後的 Y 軌跡（判定規則見 JumpArc），只拿真的跳起來的弧線校正最高點時間與高度。
 		if (_jumpRecording && _jumpArc.Update(nowTicks, player.Position.Y) != JumpArc.Outcome.Pending) FinishJumpRecord();
